@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# e5-powersam: 定时把电源/睡眠状态追加到 CSV。
+# 目的：摆脱 dmesg(5min) / logread(15min) 环形缓冲，事后可直接算容量差与真实占空比。
+# 用法：ED_SAM_INT 采样间隔秒；ED_SAM_OUT 输出文件；分组标签写在 /root/e5-power.tag。
+import os
+import subprocess
+import sys
+import time
+
+OUT = os.environ.get("ED_SAM_OUT", "/root/e5-power.csv")
+INT = float(os.environ.get("ED_SAM_INT", "60"))
+TAGF = "/root/e5-power.tag"
+PS = "/sys/class/power_supply"
+
+HEADER = ("epoch,iso,tag,bt,mono,cap_fgu,cap_bat,v_uV,i_uA,usb,bl,"
+          "wlan,rx,tx,cc_mah\n")
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def get_tag():
+    t = rd(TAGF)
+    return t if t else "-"
+
+
+_CC = {"v": ""}
+
+
+def cc_mah():
+    """从 dmesg 取最近一次库仑计累计值（整数 mAh），取不到沿用上次。"""
+    try:
+        p = subprocess.run(["dmesg"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=15)
+        txt = p.stdout.decode("utf-8", "replace")
+        i = txt.rfind("cc_mah = ")
+        if i < 0:
+            return _CC["v"]
+        j = i + len("cc_mah = ")
+        k = j
+        if k < len(txt) and txt[k] == "-":
+            k += 1
+        while k < len(txt) and txt[k].isdigit():
+            k += 1
+        if k > j:
+            _CC["v"] = txt[j:k]
+        return _CC["v"]
+    except Exception:
+        return _CC["v"]
+
+
+def main():
+    fresh = not os.path.exists(OUT)
+    f = open(OUT, "a")
+    if fresh:
+        f.write(HEADER)
+        f.flush()
+        os.fsync(f.fileno())
+
+    while True:
+        t0 = time.time()
+        try:
+            bt = float(rd("/proc/uptime", "0 0").split()[0])
+        except Exception:
+            bt = 0.0
+        mono = time.monotonic()
+
+        wl = rd("/sys/class/net/wlan0/operstate") or "none"
+        if wl == "none":
+            rx = tx = ""
+        else:
+            rx = rd("/sys/class/net/wlan0/statistics/rx_packets")
+            tx = rd("/sys/class/net/wlan0/statistics/tx_packets")
+
+        row = [
+            "%d" % int(t0),
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
+            get_tag(),
+            "%.2f" % bt,
+            "%.2f" % mono,
+            rd(PS + "/sc27xx-fgu/capacity"),
+            rd(PS + "/battery/capacity"),
+            rd(PS + "/sc27xx-fgu/voltage_now"),
+            rd(PS + "/sc27xx-fgu/current_now"),
+            rd(PS + "/usb/online"),
+            rd("/sys/class/backlight/sprd_backlight/brightness"),
+            wl,
+            rx,
+            tx,
+            cc_mah(),
+        ]
+        try:
+            f.write(",".join(row) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+
+        el = time.time() - t0
+        time.sleep(max(1.0, INT - el))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

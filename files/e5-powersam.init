@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# e5-powersam: 电源采样器，每 60 s 追加一行到 /root/e5-power.csv
+START=98
+STOP=10
+USE_PROCD=1
+
+start_service()
+{
+	procd_open_instance
+	procd_set_param command /usr/bin/python3 /usr/sbin/e5-powersam
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
