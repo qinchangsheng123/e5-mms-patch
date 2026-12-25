@@ -14,10 +14,15 @@
 # 用法：e5-usb-recover          执行一次重置
 #       e5-usb-recover status   只看状态
 
+# 禁止在串口 (COM14/ttyGS0) 执行时被 soft_connect disconnect 触发的 SIGHUP 杀掉，
+# 否则 soft_connect 会停在 disconnect 状态直到重启。
+trap '' HUP
+
 G=/sys/kernel/config/usb_gadget/linux
 U=/sys/class/udc/musb-hdrc.1.auto
 LOCKDIR=/tmp/run/e5-usb-reset
 LOCK=$LOCKDIR/lock
+NEED_CONNECT=0
 
 status() {
 	echo "udc_state=$(cat $U/state 2>/dev/null)"
@@ -52,7 +57,13 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 		exit 1
 	fi
 fi
-trap 'rmdir "$LOCK" 2>/dev/null' 0
+cleanup() {
+	if [ "$NEED_CONNECT" = 1 ] && [ -w "$U/soft_connect" ]; then
+		echo connect >"$U/soft_connect" 2>/dev/null || :
+	fi
+	rmdir "$LOCK" 2>/dev/null || :
+}
+trap 'cleanup' 0 INT TERM
 
 # 1. configfs 属性的 stat 大小恒为 4096，即使用 [ -s ] 判断"内容非空"
 #    也永远为真（见 /root/rebind.sh 的注释，2026-11-07 实测）。必须读内容。
@@ -62,10 +73,12 @@ if [ -z "$(cat "$G/UDC" 2>/dev/null)" ]; then
 	echo "已重新绑定 UDC"
 fi
 
-# 2. 软件拔插
-echo disconnect >"$U/soft_connect" 2>/dev/null || { echo "disconnect 写入失败"; exit 1; }
+# 2. 软件拔插（异常退出时 cleanup 会兜底补回 connect）
+NEED_CONNECT=1
+echo disconnect >"$U/soft_connect" 2>/dev/null || { NEED_CONNECT=0; echo "disconnect 写入失败"; exit 1; }
 sleep 2
 echo connect >"$U/soft_connect" 2>/dev/null || { echo "connect 写入失败"; exit 1; }
+NEED_CONNECT=0
 sleep 3
 
 # 3. 网卡没在桥上就补回去

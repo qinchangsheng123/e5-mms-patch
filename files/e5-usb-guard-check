@@ -21,13 +21,31 @@
 
 HOST=${GUARD_HOST:-192.168.9.2}
 DELAY=${GUARD_DELAY:-25}
+MAX_TRIES=${GUARD_TRIES:-2}
 UDC=/sys/class/udc/musb-hdrc.1.auto
 ONLINE=/sys/class/power_supply/usb/online
 STAT=/sys/class/net/usb0/statistics
 CARRIER=/sys/class/net/usb0/carrier
+GUARD_LOCK=/tmp/run/e5-usb-guard.lock
 
 probe_rx() { cat "$STAT/rx_packets" 2>/dev/null; }
 probe_tx() { cat "$STAT/tx_packets" 2>/dev/null; }
+
+# 原子锁：开机自检与拔插自愈并发触发时不重入；超过 120 s 视为陈旧锁
+mkdir -p /tmp/run 2>/dev/null
+if ! mkdir "$GUARD_LOCK" 2>/dev/null; then
+	_now=$(date +%s)
+	_m=$(stat -c %Y "$GUARD_LOCK" 2>/dev/null) || _m=0
+	case "$_m" in ''|*[!0-9]*) _m=0 ;; esac
+	if [ "$_m" -gt 0 ] && [ $((_now - _m)) -gt 120 ]; then
+		rmdir "$GUARD_LOCK" 2>/dev/null
+		mkdir "$GUARD_LOCK" 2>/dev/null || exit 0
+	else
+		logger -t e5-usb-guard "skip: another check running"
+		exit 0
+	fi
+fi
+trap 'rmdir "$GUARD_LOCK" 2>/dev/null' 0 INT TERM
 
 # 在 $1 秒内 rx 计数是否增长（数字不可比时按"没动"处理，宁可多插拔一次）
 rx_alive() {
@@ -39,10 +57,36 @@ rx_alive() {
 	[ "$_r1" -gt "$_r0" ] 2>/dev/null
 }
 
+ensure_bridge() {
+	if [ -e /sys/class/net/usb0 ] && [ -d /sys/class/net/br-lan/bridge ]; then
+		ip link set usb0 up 2>/dev/null
+		[ -e /sys/class/net/br-lan/brif/usb0 ] || {
+			ip link set usb0 master br-lan 2>/dev/null &&
+				logger -t e5-usb-guard "attached usb0 to br-lan"
+		}
+	fi
+}
+
+# 检测主机 RNDIS 数据面是否真活：先看 4 s 内有无自然流量，没有则清邻接表强制 ARP+ICMP 探测
+probe_host_rx() {
+	ensure_bridge
+	if rx_alive 4; then
+		return 0
+	fi
+	_r0=$(probe_rx)
+	[ -n "$_r0" ] || return 1
+	ip neigh del "$HOST" dev br-lan 2>/dev/null || true
+	ping -c 3 -W 1 "$HOST" >/dev/null 2>&1
+	_r1=$(probe_rx)
+	[ -n "$_r1" ] || return 1
+	[ "$_r1" -gt "$_r0" ] 2>/dev/null
+}
+
 recover() {
 	logger -t e5-usb-guard "$1 -> recover (state=$(cat "$UDC/state" 2>/dev/null) carrier=$(cat "$CARRIER" 2>/dev/null) rx=$(probe_rx) tx=$(probe_tx))"
 	/usr/sbin/e5-usb-recover >/dev/null 2>&1
 	sleep 6
+	ensure_bridge
 }
 
 sleep "$DELAY"
@@ -53,38 +97,36 @@ if [ "$usb" != "1" ]; then
 	exit 0
 fi
 
-st=$(cat "$UDC/state" 2>/dev/null)
-if [ "$st" != "configured" ]; then
-	# 开机早期 watch 可能正在处理，等一轮再确认，避免两边抢 soft_connect
-	sleep 8
-	st=$(cat "$UDC/state" 2>/dev/null)
-	if [ "$st" = "configured" ]; then
-		logger -t e5-usb-guard "state recovered by watch: $st, nothing to do"
-		exit 0
-	fi
-	recover "state=$st (2nd check)"
-else
-	# configured，但链路没载波同样算卡死
-	if [ "$(cat "$CARRIER" 2>/dev/null)" != "1" ]; then
-		recover "state=configured carrier=0"
-	else
-		if rx_alive 8; then
-			logger -t e5-usb-guard "state=configured rx advancing, nothing to do"
-			exit 0
-		fi
-		# 6 秒内一个包都没收到：可能是主机静默。主动制造一次流量，再看 rx。
-		ping -c 2 -W 2 "$HOST" >/dev/null 2>&1
-		if rx_alive 8; then
-			logger -t e5-usb-guard "state=configured rx advancing after probe, nothing to do"
-			exit 0
-		fi
-		recover "state=configured rx frozen (rx=$(probe_rx) tx=$(probe_tx))"
-	fi
-fi
+try=1
+ok=0
+while [ "$try" -le "$MAX_TRIES" ]; do
+	usb=$(cat "$ONLINE" 2>/dev/null)
+	[ "$usb" = "1" ] || { logger -t e5-usb-guard "skip: unplugged mid-check"; exit 0; }
 
-st=$(cat "$UDC/state" 2>/dev/null)
-if rx_alive 8; then
-	logger -t e5-usb-guard "after recover: state=$st rx=ok"
-else
-	logger -t e5-usb-guard "after recover: state=$st rx=frozen (rx=$(probe_rx) tx=$(probe_tx))"
+	st=$(cat "$UDC/state" 2>/dev/null)
+	if [ "$st" != "configured" ]; then
+		sleep 6
+		st=$(cat "$UDC/state" 2>/dev/null)
+	fi
+	if [ "$st" != "configured" ]; then
+		recover "state=$st (try=$try)"
+	elif [ "$(cat "$CARRIER" 2>/dev/null)" != "1" ]; then
+		recover "state=configured carrier=0 (try=$try)"
+	elif probe_host_rx; then
+		logger -t e5-usb-guard "state=configured rx ok (try=$try)"
+		ok=1
+		break
+	else
+		recover "state=configured rx frozen (try=$try rx=$(probe_rx) tx=$(probe_tx))"
+	fi
+	try=$((try + 1))
+done
+
+if [ "$ok" = 0 ]; then
+	st=$(cat "$UDC/state" 2>/dev/null)
+	if probe_host_rx; then
+		logger -t e5-usb-guard "after recover: state=$st rx=ok"
+	else
+		logger -t e5-usb-guard "after recover: state=$st rx=still-frozen (rx=$(probe_rx) tx=$(probe_tx))"
+	fi
 fi

@@ -22,6 +22,22 @@
 
 实测：双击入口从启动到装完自检 5.8 s；解压到独立目录复测 4.7 s，三个核心文件 md5 全对。
 
+## 1.0.13 — 2026-12-25
+
+- **深睡期基带热重载自愈（防漏收短信）**：`e5-deepsleep` 在 300 s `CLOCK_BOOTTIME` 复核窗口合并查询
+  `AT+CFUN?;+CNMI?;+CREG?;+CEREG?;+CTZR?`（零额外唤醒），异常调用 `e5-modem-guard rf-restore`
+  （加锁并必补 `AT+CNMI=2,1,1,1,0`）并留 25 s 恢复宽限期，AT 失败 20 s 短重试；同步解决深睡冻结
+  `CLOCK_MONOTONIC` 看门狗导致的黑障。
+- **熄屏静音 5G `+CSQ/+CESQ` 信号 URC（`AT+CCED=2,8` / `1,8`）**：`e5-deepsleep` 熄屏下发
+  `AT+CCED=2,8` 停报信号微调 URC、亮屏恢复 `1,8`；实测纯拔线 20.67 h 均流 **`19.83 mA / 80.9 mW`**
+  （纯熄屏 `19.49 mA`，深睡占空比 `99.3%`，续航约 6.3 天）。
+- **防深睡抢睡截断短信转发（消除 10~20 min 延迟）**：`e5-deepsleep` 监听内核 `sms_events` 序号
+  持醒 ≤25 s + 孤立 CP 唤醒 3.0 s 缓冲（不盯会被巡检重写的 `inbox.json` mtime）；实测 6 条真短信
+  全部 5~11 s 推送完成。
+- **插线自动 RNDIS 自愈 + 串口防自杀兜底**：`e5-deepsleep` 检测 `usb/online` `0->1` 10 s 后脱离触发
+  `e5-usb-guard-check`（原子锁、自动补入 `br-lan`、清邻接表 ARP+ICMP `rx_packets` 双向探测，最多重试
+  2 轮）；`e5-usb-recover` 增加 `trap '' HUP` 与 `NEED_CONNECT` 退出兜底。
+
 ## 1.0.12 — 2026-12-16
 
 - **功耗采样器随包分发（防重装丢失）**：`files/e5-powersam` 与 `files/e5-powersam.init` 正式纳入发布包，

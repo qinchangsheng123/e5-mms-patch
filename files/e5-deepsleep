@@ -13,7 +13,9 @@
 """
 import calendar
 import fcntl
+import glob
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -27,6 +29,9 @@ LOG_MAX = 262144          # 256 KB 后截断保留尾部
 LOG_KEEP = 600            # 保留行数
 
 QUEUE = "/etc/unisoc-modem/forward/queue"
+SMS_EVENTS_GLOB = "/sys/bus/platform/devices/*/sms_events"
+DELIVERY_LOG = "/etc/unisoc-modem/forward/delivery.log"
+USB_GUARD = "/usr/sbin/e5-usb-guard-check"
 BL = "/sys/class/backlight/sprd_backlight/brightness"
 USB_ON = "/sys/class/power_supply/usb/online"
 ALARM = "/sys/class/rtc/rtc0/wakealarm"
@@ -43,7 +48,14 @@ GAP = float(os.environ.get("ED_GAP", "0.5"))           # 入睡前的静默等�
 IDLE_GATED = float(os.environ.get("ED_IDLE", "5"))     # 门禁不通过时的轮询
 USB_SETTLE = float(os.environ.get("ED_USB_SETTLE", "6"))  # USB 拔出后需连续为 0 的秒数，避免拔插抖动误入挂起
 QUIET_URC = os.environ.get("ED_QUIET_URC", "1") == "1"   # 熄屏降基站位置/时区 URC，亮屏恢复
-URC_VERIFY_EVERY = float(os.environ.get("ED_URC_VERIFY", "300"))  # 熄屏下复核 CREG/CEREG 是否被 MM 重置
+MODEM_HEALTH = os.environ.get("ED_MODEM_HEALTH", "1") == "1"  # BOOTTIME 级基带 CFUN/CNMI 自愈（不受深睡冻结 MONOTONIC 影响）
+MODEM_GUARD = "/etc/e5/modem-guard/e5-modem-guard"
+URC_VERIFY_EVERY = float(os.environ.get("ED_URC_VERIFY", "300"))  # 复核 CFUN/CNMI/CREG/CEREG 周期（CLOCK_BOOTTIME）
+HEALTH_RETRY_RTC = int(os.environ.get("ED_HEALTH_RETRY", "20"))   # AT 探测失败（如 CP 刚 assert 重载）时的短兜底秒数
+POST_RECOVER_HOLD = float(os.environ.get("ED_RECOVER_HOLD", "25"))  # CFUN=0->1 自愈后保持清醒秒数，让滞留短信落队
+SMS_HOLD = float(os.environ.get("ED_SMS_HOLD", "25"))          # 检出新短信事件后保持清醒秒数，覆盖 scan->inbox->入队窗口
+CP_WAKE_GAP = float(os.environ.get("ED_CP_GAP", "3.0"))        # 孤立 CP 唤醒后保留短观察窗，防 0.5s 抢先挂起
+USB_GUARD_DELAY = os.environ.get("ED_USB_GUARD_DELAY", "10")   # USB 从 0->1 插线后自检 RNDIS 延迟秒数
 DRYRUN = os.environ.get("ED_DRYRUN", "0") == "1"
 FORCE_USB = os.environ.get("ED_FORCE_USB", "0") == "1"   # 测试用：忽略 usb-online 门禁
 SYNC_OFF = os.environ.get("ED_SYNC_OFF", "1") == "1"     # 关掉 sync_on_suspend
@@ -55,6 +67,7 @@ DUR = float(os.environ.get("ED_DUR", "0"))             # >0 时到点自动退�
 STOP = False
 _usb0_since = [None]   # USB 首次读到 0 的 BOOTTIME；用列表避免 global 声明
 _urc_state = [None, None, None, 0.0, 0.0]  # [已生效档位, mm_pid, 上次失败档位, 下次重试 bt, 上次复核 bt]
+_health_state = [0, False, 0.0, 0.0]  # [连续探测失败数, 是否需要短 RTC 重试, 下次强制复查 bt, 恢复后保持清醒截止 bt]
 
 
 def _on_sig(signum, frame):
@@ -168,6 +181,51 @@ def qlen():
         return -1
 
 
+def sms_event_seq():
+    """读取内核 sms_events 当前最大序号；无文件或空时返回 0。"""
+    best = 0
+    for path in glob.glob(SMS_EVENTS_GLOB):
+        try:
+            with open(path) as f:
+                for line in f:
+                    parts = line.split()
+                    if parts:
+                        seq = int(parts[0])
+                        if seq > best:
+                            best = seq
+        except Exception:
+            pass
+    return best
+
+
+def file_mtime(path):
+    """安全读取文件 mtime；不可读时返回 0.0。"""
+    try:
+        return os.path.getmtime(path)
+    except Exception:
+        return 0.0
+
+
+def trigger_usb_guard():
+    """USB 拔出后重新插线 (0->1) 时，后台脱离触发一次 RNDIS 自检自愈。"""
+    if DRYRUN or not os.path.isfile(USB_GUARD):
+        return
+    try:
+        env = os.environ.copy()
+        env["GUARD_DELAY"] = str(USB_GUARD_DELAY)
+        subprocess.Popen(
+            [USB_GUARD],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        log("usb: 检测到插线 (0->1)，%ss 后自检 RNDIS" % USB_GUARD_DELAY, force=True)
+    except Exception as e:
+        log("usb: 触发自检异常 %r" % (e,), force=True)
+
+
 def gate():
     """返回 (可睡, 原因)。"""
     if os.path.exists(OFF):
@@ -193,9 +251,58 @@ def gate():
     return True, "ok"
 
 
+def _restore_cnmi(cur):
+    """恢复主卡短信实时上报 +CNMI=2,1,1,1,0（经 e5-at 走 MM 通道）。"""
+    try:
+        r = subprocess.run(
+            ["/usr/bin/e5-at", "-t", "8", "AT+SPACTCARD=0;+CNMI=2,1,1,1,0"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
+        out = r.stdout.decode("utf-8", "replace")
+        if r.returncode == 0 and "OK" in out:
+            log("modem: CNMI=%s 异常 -> 已恢复 2,1,1,1,0" % cur, force=True)
+            return True
+        log("modem: CNMI=%s 恢复失败 rc=%d" % (cur, r.returncode), force=True)
+    except Exception as e:
+        log("modem: CNMI=%s 恢复异常 %r" % (cur, e), force=True)
+    return False
+
+
+def _restore_rf(cfun):
+    """基带热重载后停在 CFUN=0/4：调用 modem-guard rf-restore 完整拉起射频并恢复 CNMI。"""
+    log("modem: 检测到 CFUN=%s（射频关闭），立即执行自愈" % cfun, force=True)
+    ok = False
+    if os.path.isfile(MODEM_GUARD):
+        try:
+            r = subprocess.run(
+                [MODEM_GUARD, "rf-restore"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150)
+            ok = (r.returncode == 0)
+            log("modem: rf-restore 完成 rc=%d" % r.returncode, force=True)
+        except Exception as e:
+            log("modem: rf-restore 异常 %r，退回直接 AT+CFUN=1" % (e,), force=True)
+    if not ok:
+        try:
+            subprocess.run(["/usr/bin/e5-at", "-t", "15", "AT+CFUN=1"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+            time.sleep(8)
+            _restore_cnmi("post-cfun1")
+        except Exception as e:
+            log("modem: 直接 AT+CFUN=1 异常 %r" % (e,), force=True)
+    # 射频刚恢复时网络侧滞留短信会在 5~25 s 内集中到达，留出宽限期收完再睡
+    _health_state[3] = bt() + POST_RECOVER_HOLD
+    _urc_state[0] = None  # 强制重新同步亮/熄屏 URC 档位
+
+
 def sync_urc(force_mode=None):
-    """按背光状态切换基站位置/时区 URC，避免熄屏期间小区重选频繁唤醒 AP。"""
-    if not QUIET_URC or DRYRUN:
+    """按背光状态切换基站位置/时区 URC，并按 CLOCK_BOOTTIME 周期自愈 CFUN=0 与 CNMI=0。
+
+    关键背景（2026-12-18 实证）：基带 CP 发生 MN_AL assert 热重载后会停在 CFUN=0 +
+    CNMI=0,0,0,1,0；深睡期间 CLOCK_MONOTONIC 被冻结，e5-modem-guard 的 sleep 180
+    会拖长成 5~15 小时。e5-deepsleep 本身按 RTC（BOOTTIME）每 600 s 唤醒一次，
+    把 CFUN?/CNMI? 合并进同一次 AT 复核，零额外唤醒即可把黑障压到 <=10 分钟（撞上
+    assert 重载时 20 s 短重试自愈）。
+    """
+    if DRYRUN or (not QUIET_URC and not MODEM_HEALTH):
         return
     if force_mode is None:
         b = rd(BL, "")
@@ -204,25 +311,67 @@ def sync_urc(force_mode=None):
         want = force_mode
     mmpid = rd(MM_PID, "")
     now = bt()
-    if force_mode is None and _urc_state[0] == want:
-        if want == "full":
+
+    # 1) BOOTTIME 周期健康复核（单条合并 AT 同时查 CFUN/CNMI/CREG/CEREG/CTZR）
+    need_urc_apply = (QUIET_URC and (force_mode is not None or _urc_state[0] != want or _urc_state[1] != mmpid))
+    due_retry = (_health_state[1] and now >= _health_state[2])
+    due_periodic = (now - _urc_state[4] >= URC_VERIFY_EVERY)
+
+    if force_mode is None and (due_retry or (due_periodic and (MODEM_HEALTH or (QUIET_URC and want == "quiet")))):
+        _urc_state[4] = now
+        try:
+            chk = subprocess.run(
+                ["/usr/bin/e5-at", "-t", "5", "AT+CFUN?;+CNMI?;+CREG?;+CEREG?;+CTZR?"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8)
+            txt = chk.stdout.decode("utf-8", "replace")
+            m_cf = re.search(r"\+CFUN:\s*(\d+)", txt)
+            m_cn = re.search(r"\+CNMI:\s*([0-9,]+)", txt)
+            if chk.returncode != 0 or m_cf is None:
+                _health_state[0] += 1
+                if MODEM_HEALTH and _health_state[0] <= 3:
+                    _health_state[1] = True
+                    _health_state[2] = now + HEALTH_RETRY_RTC
+                    log("modem: 复核失败 rc=%d (%d/3)，%ds 后短重试"
+                        % (chk.returncode, _health_state[0], HEALTH_RETRY_RTC), force=True)
+                else:
+                    _health_state[1] = False
+                    log("modem: 复核连续失败 rc=%d (%d次)，退回周期复查"
+                        % (chk.returncode, _health_state[0]), force=True)
+                return
+            _health_state[0] = 0
+            _health_state[1] = False
+            cfun = m_cf.group(1)
+            cnmi = m_cn.group(1) if m_cn else ""
+            if MODEM_HEALTH and cfun != "1":
+                _restore_rf(cfun)
+                mmpid = rd(MM_PID, "")
+                now = bt()
+                _urc_state[4] = now
+                need_urc_apply = QUIET_URC
+            else:
+                if MODEM_HEALTH and cnmi and not cnmi.startswith("2,1,"):
+                    _restore_cnmi(cnmi)
+                if QUIET_URC and want == "quiet" and not need_urc_apply:
+                    if "+CREG: 1," in txt and "+CEREG: 1," in txt and "+CTZR:0" in txt:
+                        return
+                    need_urc_apply = True
+        except Exception as e:
+            _health_state[0] += 1
+            if MODEM_HEALTH and _health_state[0] <= 3:
+                _health_state[1] = True
+                _health_state[2] = now + HEALTH_RETRY_RTC
+            else:
+                _health_state[1] = False
+            log("modem: 复核异常 %r (%d)" % (e, _health_state[0]), force=True)
             return
-        if _urc_state[1] == mmpid:
-            if now - _urc_state[4] < URC_VERIFY_EVERY:
-                return
-            _urc_state[4] = now
-            try:
-                chk = subprocess.run(
-                    ["/usr/bin/e5-at", "-t", "5", "AT+CREG?;+CEREG?;+CTZR?"],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8)
-                txt = chk.stdout.decode("utf-8", "replace")
-                if chk.returncode == 0 and "+CREG: 1," in txt and "+CEREG: 1," in txt and "+CTZR:0" in txt:
-                    return
-            except Exception:
-                return
+
+    if not QUIET_URC or not need_urc_apply:
+        return
     if force_mode is None and _urc_state[2] == want and now < _urc_state[3]:
         return
-    cmd = "AT+CREG=1;+CGREG=1;+CEREG=1;+CTZR=0" if want == "quiet" else "AT+CREG=2;+CGREG=2;+CEREG=2;+CTZR=1"
+    cmd = ("AT+CREG=1;+CGREG=1;+CEREG=1;+CTZR=0;+CCED=2,8"
+           if want == "quiet"
+           else "AT+CREG=2;+CGREG=2;+CEREG=2;+CTZR=1;+CCED=1,8")
     try:
         r = subprocess.run(["/usr/bin/e5-at", "-t", "5", cmd],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8)
@@ -235,17 +384,21 @@ def sync_urc(force_mode=None):
             _urc_state[3] = 0.0
             _urc_state[4] = now
             msg = ("re-quiet (MM 重置后已重新压低)" if prev == "quiet" and want == "quiet"
-                   else "screen-off -> quiet (CREG/CGREG/CEREG=1, CTZR=0)" if want == "quiet"
-                   else "screen-on -> full (2,2,2,1)")
+                   else "screen-off -> quiet (CREG/CGREG/CEREG=1, CTZR=0, CCED=2,8)" if want == "quiet"
+                   else "screen-on -> full (2,2,2,1, CCED=1,8)")
             log("urc: %s" % msg, force=True)
         else:
             _urc_state[2] = want
             _urc_state[3] = now + 30.0
-            log("urc: %s 失败 rc=%d" % (want, r.returncode))
+            if MODEM_HEALTH and _health_state[0] < 3:
+                _health_state[0] += 1
+                _health_state[1] = True
+                _health_state[2] = now + HEALTH_RETRY_RTC
+            log("urc: %s 失败 rc=%d" % (want, r.returncode), force=True)
     except Exception as e:
         _urc_state[2] = want
         _urc_state[3] = now + 30.0
-        log("urc: %s 异常 %r" % (want, e))
+        log("urc: %s 异常 %r" % (want, e), force=True)
 
 
 def cp_busy():
@@ -325,7 +478,7 @@ def single_cycle():
         return "gate:" + why, 0.0, 0.0, 0.0, 0.0
 
     q = qlen()
-    rtc = RTC_IDLE if q <= 0 else RTC_BUSY
+    rtc = HEALTH_RETRY_RTC if _health_state[1] else (RTC_IDLE if q <= 0 else RTC_BUSY)
 
     set_alarm(rtc)
 
@@ -393,6 +546,17 @@ def main():
     fails = 0
     tiny = 0
     last_reason = ""
+    prev_usb = rd(USB_ON, "0")
+    sms_state = [sms_event_seq(), 0.0, 0.0]  # [seq, hold_until_bt, hold_start_deliv_mt]
+
+    def check_sms_activity():
+        cur_seq = sms_event_seq()
+        if cur_seq != sms_state[0]:
+            sms_state[0] = cur_seq
+            if sms_state[1] <= bt():
+                sms_state[2] = file_mtime(DELIVERY_LOG)
+            sms_state[1] = max(sms_state[1], bt() + SMS_HOLD)
+            log("sms: 检测到新短信事件 seq=%d，保持清醒 %.0fs 等待收信入队" % (cur_seq, SMS_HOLD), force=True)
 
     gap = GAP
     while not STOP:
@@ -400,6 +564,10 @@ def main():
             log("time limit %.0fs reached" % DUR)
             break
         sync_urc()
+        cur_usb = rd(USB_ON, "0")
+        if prev_usb == "0" and cur_usb == "1":
+            trigger_usb_guard()
+        prev_usb = cur_usb
         ok, why = gate()
         if not ok:
             if why != last_reason:
@@ -410,6 +578,41 @@ def main():
         if last_reason:
             log("armed: 门禁通过，进入休眠循环", force=True)
             last_reason = ""
+
+        # 射频刚自愈：留出宽限期让运营商滞留短信到达并落队列，再进入深睡
+        if _health_state[3] > bt():
+            rem = _health_state[3] - bt()
+            log("modem: 自愈后宽限 %.0fs 等待滞留短信" % rem, force=True)
+            while bt() < _health_state[3] and not STOP:
+                if gate()[0] is False:
+                    break
+                if qlen() > 0:
+                    break
+                nap(2)
+            if STOP:
+                break
+            if not gate()[0]:
+                continue
+
+        # 新短信到达：等 e5-sms-receive 读 SIM -> inbox -> sms-forward 入队/直发完成再睡
+        check_sms_activity()
+        while sms_state[1] > bt() and not STOP:
+            if not gate()[0]:
+                sms_state[1] = 0.0
+                break
+            if qlen() > 0:
+                sms_state[1] = 0.0
+                break
+            if sms_state[2] > 0.0 and file_mtime(DELIVERY_LOG) > sms_state[2] and qlen() <= 0:
+                nap(1.0)
+                sms_state[1] = 0.0
+                break
+            nap(0.5)
+            check_sms_activity()
+        if STOP:
+            break
+        if not gate()[0]:
+            continue
 
         # 有短信待发：先让它跑完，最多等 120 s
         if qlen() > 0:
@@ -433,7 +636,8 @@ def main():
         ok, why = gate()
         if not ok:
             continue
-        if qlen() > 0:
+        check_sms_activity()
+        if sms_state[1] > bt() or qlen() > 0:
             continue
 
         sn1, nm1 = mpm_snapshot()
@@ -479,6 +683,7 @@ def main():
         #   <0.2 s  挂起没走完就被打断，快速重试；连撞 5 次才退让
         #   队列有活 / CP 还挂着锁 -> 等它处理完
         #   其余一律回 GAP
+        check_sms_activity()
         if slept < 0.2:
             tiny += 1
             gap = 8.0 if tiny >= 5 else 1.0
@@ -486,6 +691,8 @@ def main():
             tiny = 0
             if qlen() > 0 or cp_busy() > 0:
                 gap = max(GAP, 3.0)
+            elif slept >= 10 and wstr != "-":
+                gap = max(GAP, CP_WAKE_GAP)
             else:
                 gap = GAP
 

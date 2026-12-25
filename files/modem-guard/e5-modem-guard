@@ -101,27 +101,43 @@ wait_ok() {
 	return 1
 }
 
+# 基带冷重载或 CFUN=0->1 后 +CNMI 会回落到 0,0,0,1,0，导致不再上报 +CMTI URC，
+# 深睡期间短信无法触发 sms_events 实时收信。强制校验并恢复主卡 +CNMI=2,1,1,1,0。
+ensure_cnmi() {
+	cn=$(timeout 15 e5-at -t 8 "AT+SPACTCARD=0;+CNMI?" 2>/dev/null | tr -d '\r' |
+		sed -n 's/^+CNMI: *//p' | head -1)
+	case "$cn" in
+	2,1,*) return 0 ;;
+	"") return 1 ;;
+	esac
+	log "短信上报被关（CNMI=$cn），恢复 AT+SPACTCARD=0;+CNMI=2,1,1,1,0"
+	timeout 15 e5-at -t 8 "AT+SPACTCARD=0;+CNMI=2,1,1,1,0" >>"$LOG" 2>&1
+}
+
 # AT+CFUN=1,1 之后基带有可能停在 CFUN=0（射频关闭）。这时 ModemManager 会把 modem
 # 对象整个丢掉（mmcli -L 空），再怎么重启服务都没用，必须显式把射频打开。
 ensure_rf() {
 	cf=$(timeout 20 e5-at -t 15 "AT+CFUN?" 2>/dev/null | tr -d '\r' |
 		sed -n 's/^+CFUN: *\([0-9]*\).*/\1/p' | head -1)
 	case "$cf" in
-	"" | 1) return 0 ;;	# 读不到就交给后面的正常流程，1 表示已经开着
+	"" | 1) ensure_cnmi; return 0 ;;	# 读不到就交给后面的正常流程，1 表示已经开着
 	esac
 	log "射频处于 CFUN=$cf（关闭状态），执行 AT+CFUN=1"
 	timeout 25 e5-at -t 15 "AT+CFUN=1" >>"$LOG" 2>&1
 	sleep 8
+	ensure_cnmi
 }
 
 # ModemManager 的 registration-state 是缓存值。2026-11-10 实测出现过
 # mmcli 报 state=connected / reg=home / 运营商正确，AT 层却是 CFUN=0 +
 # CSQ=0 + CREG 未注册：短信一条都收不到，而 judge() 会判"正常"永不介入。
-# 所以每轮直接问基带射频档位，拿到非 1 就当作异常单点处理。
+# 2026-12-18 实测基带 MN_AL assert 热重载后同样停在 CFUN=0 + CNMI=0,0,0,1,0。
+# 每轮合并查 AT+CFUN?;+CNMI?，零额外 AT 交互同时防射频关和短信上报关。
 # 返回 0 = 射频确实关着（RF_CFUN 里是读到的档位），1 = 正常或读不到。
 rf_off() {
-	RF_CFUN=$(timeout 20 e5-at -t 15 "AT+CFUN?" 2>/dev/null | tr -d '\r' |
-		sed -n 's/^+CFUN: *\([0-9]*\).*/\1/p' | head -1)
+	_out=$(timeout 20 e5-at -t 15 "AT+CFUN?;+CNMI?" 2>/dev/null | tr -d '\r')
+	RF_CFUN=$(printf '%s\n' "$_out" | sed -n 's/^+CFUN: *\([0-9]*\).*/\1/p' | head -1)
+	RF_CNMI=$(printf '%s\n' "$_out" | sed -n 's/^+CNMI: *//p' | head -1)
 	case "$RF_CFUN" in
 	"" | 1) return 1 ;;
 	esac
@@ -134,7 +150,17 @@ rf_off() {
 #   failed   —— 必须重启 MM，mmcli --enable 无效
 #   丢对象   —— mmcli -L 空，必须重启 MM
 # 射频重开还会让 bearer 失效，netifd 不一定自己重拨，最后补一次 ifup。
+# 最后必须恢复 +CNMI=2,1,1,1,0，否则 +CMTI URC 失效、深睡收不到实时短信。
 rf_restore() {
+	if ! mkdir "$LOCK" 2>/dev/null; then
+		log "已有恢复流程在执行，跳过本次 rf_restore"
+		return 0
+	fi
+	if ! rf_off; then
+		ensure_cnmi
+		rmdir "$LOCK" 2>/dev/null
+		return 0
+	fi
 	log "射频被关（CFUN=$RF_CFUN），执行 AT+CFUN=1"
 	timeout 25 e5-at -t 15 "AT+CFUN=1" >>"$LOG" 2>&1
 	sleep 10
@@ -163,9 +189,11 @@ rf_restore() {
 		fi
 		;;
 	esac
+	ensure_cnmi
 	# 射频重开后 bearer 往往已掉，netifd 有时不自己重拨，补一次 ifup
 	ip -4 addr show sipa_eth0 2>/dev/null | grep -q 'inet ' || ifup wan >/dev/null 2>&1
 	log "射频已开启，当前：$(desc)"
+	rmdir "$LOCK" 2>/dev/null
 }
 
 recover() {
@@ -174,13 +202,13 @@ recover() {
 
 	log "步骤1/3：重启 ModemManager"
 	/etc/init.d/modemmanager restart >/dev/null 2>&1
-	if wait_ok 120; then log "恢复成功（重启 MM）：$(desc)"; return 0; fi
+	if wait_ok 120; then ensure_cnmi; log "恢复成功（重启 MM）：$(desc)"; return 0; fi
 
 	log "步骤2/3：AT 软复位基带 AT+CFUN=1,1"
 	e5-at -t 20 "AT+CFUN=1,1" >>"$LOG" 2>&1
 	sleep 15
 	ensure_rf
-	if wait_ok 120; then log "恢复成功（CFUN=1,1）：$(desc)"; return 0; fi
+	if wait_ok 120; then ensure_cnmi; log "恢复成功（CFUN=1,1）：$(desc)"; return 0; fi
 
 	log "步骤3/3：重启整个 modem 栈（t551m-at / e5-modemd / ModemManager）"
 	/etc/init.d/t551m-at restart >/dev/null 2>&1
@@ -189,7 +217,7 @@ recover() {
 	/etc/init.d/modemmanager restart >/dev/null 2>&1
 	sleep 10
 	ensure_rf
-	if wait_ok 120; then log "恢复成功（整栈重启）：$(desc)"; return 0; fi
+	if wait_ok 120; then ensure_cnmi; log "恢复成功（整栈重启）：$(desc)"; return 0; fi
 
 	log "!! 三级恢复全部失败：$(desc)"
 	return 1
@@ -231,6 +259,10 @@ cmd_run() {
 			sleep "$INTERVAL"
 			continue
 		fi
+		case "$RF_CNMI" in
+		"" | 2,1,*) ;;
+		*) ensure_cnmi ;;
+		esac
 		judge
 		rc=$?
 		bad=$(cat "$BADF" 2>/dev/null || echo 0)
@@ -286,6 +318,7 @@ cmd_run() {
 case "$1" in
 	status) cmd_status ;;
 	recover) probe; recover ;;
+	rf-restore) rf_off && rf_restore || ensure_cnmi ;;
 	run) cmd_run ;;
-	*) echo "用法: $0 {status|run|recover}" >&2; exit 2 ;;
+	*) echo "用法: $0 {status|run|recover|rf-restore}" >&2; exit 2 ;;
 esac
