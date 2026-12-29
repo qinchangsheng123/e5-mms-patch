@@ -47,6 +47,7 @@ RTC_BUSY = int(os.environ.get("ED_RTC_BUSY", "30"))    # 队列有活时的短�
 GAP = float(os.environ.get("ED_GAP", "0.5"))           # 入睡前的静默等待
 IDLE_GATED = float(os.environ.get("ED_IDLE", "5"))     # 门禁不通过时的轮询
 USB_SETTLE = float(os.environ.get("ED_USB_SETTLE", "6"))  # USB 拔出后需连续为 0 的秒数，避免拔插抖动误入挂起
+SCREEN_SETTLE = float(os.environ.get("ED_SCREEN_SETTLE", "3"))  # 背光刚熄后等显示/驱动收尾的秒数，避免紧邻亮屏挂起 EBUSY
 QUIET_URC = os.environ.get("ED_QUIET_URC", "1") == "1"   # 熄屏降基站位置/时区 URC，亮屏恢复
 MODEM_HEALTH = os.environ.get("ED_MODEM_HEALTH", "1") == "1"  # BOOTTIME 级基带 CFUN/CNMI 自愈（不受深睡冻结 MONOTONIC 影响）
 MODEM_GUARD = "/etc/e5/modem-guard/e5-modem-guard"
@@ -66,6 +67,8 @@ DUR = float(os.environ.get("ED_DUR", "0"))             # >0 时到点自动退�
 
 STOP = False
 _usb0_since = [None]   # USB 首次读到 0 的 BOOTTIME；用列表避免 global 声明
+_screen_was_on = [False]   # 是否观察到亮屏（背光 > 0），用于熄屏防抖只在 >0->0 时生效
+_screen0_since = [None]    # 背光首次读到 0 的 BOOTTIME
 _urc_state = [None, None, None, 0.0, 0.0]  # [已生效档位, mm_pid, 上次失败档位, 下次重试 bt, 上次复核 bt]
 _health_state = [0, False, 0.0, 0.0]  # [连续探测失败数, 是否需要短 RTC 重试, 下次强制复查 bt, 恢复后保持清醒截止 bt]
 
@@ -247,7 +250,19 @@ def gate():
         _usb0_since[0] = None
     b = rd(BL, "?")
     if b not in ("0", ""):
+        _screen_was_on[0] = True
+        _screen0_since[0] = None
         return False, "screen-on=%s" % b
+    if _screen_was_on[0]:
+        # 刚熄灭：等显示/背光/触控的驱动收尾完成再挂起，避免紧邻亮屏
+        # 的 wakelock 造成 EBUSY 重试；持续深睡期间 _screen_was_on 为假，无额外开销。
+        now = bt()
+        if _screen0_since[0] is None:
+            _screen0_since[0] = now
+        if now - _screen0_since[0] < SCREEN_SETTLE:
+            return False, "screen-settle"
+        _screen_was_on[0] = False
+        _screen0_since[0] = None
     return True, "ok"
 
 
@@ -573,7 +588,7 @@ def main():
             if why != last_reason:
                 log("idle: %s" % why, force=True)
                 last_reason = why
-            nap(IDLE_GATED)
+            nap(0.5 if why == "screen-settle" else IDLE_GATED)
             continue
         if last_reason:
             log("armed: 门禁通过，进入休眠循环", force=True)
@@ -728,5 +743,3 @@ if __name__ == "__main__":
     except Exception as e:
         log("FATAL %r" % (e,))
         sys.exit(1)
-
-

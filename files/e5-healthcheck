@@ -1,0 +1,472 @@
+#!/usr/bin/python3
+"""E5 一键只读体检（e5-healthcheck）。
+
+用法：
+    /usr/sbin/e5-healthcheck          人类可读摘要
+    /usr/sbin/e5-healthcheck --json   JSON 输出
+
+退出码：全部通过 0，任一项失败 1。只读取 /proc、/sys、/etc、/usr、/run，
+不写任何文件、不重启服务、不调用 pgrep/pkill。
+
+体检项：
+  1. 重装必补 4 件套：xdg-dbus-proxy、/etc/e5/usb-rndis、/opt/e5/android vendor
+     关键件、/lib/firmware/ 14 项固件。
+     （大固件单独备份：E5_BACKUP_BIG=1 sh backup-e5.sh；日常配置备份默认不含
+      /opt/e5/android ~709 MB 与 /lib/firmware ~9 MB。）
+  2. 7 个核心守护进程及 pid 文件一致性（e5-powersam 统一采样器覆盖原 8 项职能：
+     核验 unified 标记 PID 与 e5-powersam 一致，且无独立 powermon/service.sh 残留）。
+  3. 5G SA 注册/信号（/run/t551m-sims.json）与短信转发队列。
+  4. 部署版本、批次 A+B/W2 幂等补丁标记，以及三份功率数据流鲜度与格式：
+     /root/e5-power.csv（15 列）、/tmp/e5-power-summary.json、
+     /tmp/powermon/samples.csv（12 列）。
+      同步输出 battery/capacity、sc27xx-fgu OCV 估算电量与 e5-charge 停充状态。
+  5. /mnt/e5-data 挂载态（只读/读写与挂载点状态）。
+"""
+import json
+import os
+import re
+import sys
+import time
+
+FW_REQUIRED = [
+    "audio_structure", "aw87xxx_acf.bin", "codec.xml", "cvs", "dsp_vbc",
+    "gnssmodem.bin", "l_agdsp_a.img", "regulatory.db", "regulatory.db.p7s",
+    "wcnmodem.bin", "wifi_board_config.ini", "wifi_board_config.xpe.ini",
+    "wifi_board_config_aa.ini", "wifi_board_config_aa.xpe.ini",
+]
+
+DAEMONS = [
+    ("e5-modem-guard", lambda a: any(x.endswith("/etc/e5/modem-guard/e5-modem-guard") for x in a) and "run" in a),
+    ("e5-charge", lambda a: any(x.endswith("/usr/libexec/e5-charge") for x in a)),
+    ("t551m-sim-status", lambda a: any(x.endswith("/usr/libexec/t551m-sim-status") for x in a)),
+    ("unisoc-sms-forward", lambda a: any(x.endswith("/usr/libexec/unisoc-modem/sms-forward") for x in a) and "run" in a),
+    ("e5-data-ondemand", lambda a: any(x.endswith("/etc/e5/power/data-ondemand.sh") for x in a) and "run" in a),
+    ("e5-powersam (unified powermon)", lambda a: any(x.endswith("/usr/sbin/e5-powersam") for x in a)),
+    ("e5-deepsleep", lambda a: any(x.endswith("/usr/sbin/e5-deepsleep") for x in a)),
+]
+POWERSAM_NAME = "e5-powersam (unified powermon)"
+UNIFIED_MARKER = "/var/run/powermon.unified"
+
+PIDFILES = {
+    "e5-data-ondemand": "/run/e5-data-ondemand.pid",
+    "e5-deepsleep": "/run/e5-deepsleep.pid",
+}
+
+PATCH_MARKERS = [
+    ("forward_v4", "/usr/libexec/unisoc-modem/sms-forward", "e5-forward-queue-v4"),
+    ("data_ondemand", "/etc/e5/power/data-ondemand.sh", "SIGUSR1"),
+    ("deepsleep", "/usr/sbin/e5-deepsleep", "SCREEN_SETTLE"),
+    ("opt2_api", "/usr/share/e5-infoscreen/api.uc", "e5-opt2-dark-ttl"),
+    ("opt2_sim", "/usr/libexec/t551m-sim-status", "e5-opt2-sim-status"),
+    ("opt2_sim10", "/usr/libexec/t551m-sim-status", "min(10.0"),
+    ("upgrade", "/usr/libexec/e5-upgrade", "e5-patch-writable-workdir"),
+    ("powermon_backend", "/usr/share/e5-infoscreen/www/plugins/powermon/backend.uc", "e5-cc-range"),
+    ("powermon_card", "/usr/share/e5-infoscreen/www/powermon-card.js", "e5-cc-range"),
+    ("powermon_luci", "/www/luci-static/resources/view/powermon/index.js", "e5-cc-range"),
+    ("powersam_summary", "/usr/sbin/e5-powersam", "e5-power-summary.json"),
+    ("powersam_unified", "/usr/sbin/e5-powersam", "powermon.unified"),
+    ("powermon_unified", "/usr/share/e5-infoscreen/www/plugins/powermon/backend.uc", "e5-w2-unified-v1"),
+    ("charge_ocv", "/usr/libexec/e5-charge", "e5-charge-ocv-guard-v1"),
+]
+
+# 本机 DTB /battery/ocv-capacity-table-0（25°C，毫伏 -> %），与实机 DTB 一致。
+OCV_TABLE = [
+    (3416, 0), (3464, 5), (3509, 10), (3552, 15), (3585, 20),
+    (3621, 25), (3643, 30), (3666, 35), (3698, 40), (3750, 45),
+    (3776, 50), (3813, 55), (3856, 60), (3898, 65), (3951, 70),
+    (3997, 75), (4053, 80), (4104, 85), (4172, 90), (4231, 95),
+    (4326, 100),
+]
+
+
+def rd(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def ocv_to_pct(ocv_mv):
+    if ocv_mv <= OCV_TABLE[0][0]:
+        return 0.0
+    if ocv_mv >= OCV_TABLE[-1][0]:
+        return 100.0
+    for (v0, p0), (v1, p1) in zip(OCV_TABLE, OCV_TABLE[1:]):
+        if v0 <= ocv_mv <= v1:
+            return p0 + (ocv_mv - v0) * (p1 - p0) / float(v1 - v0)
+    return None
+
+
+def battery_ocv_detail():
+    """只读汇总当前电池显示容量、fgu OCV 估算电量与 e5-charge 停充状态。"""
+    cap = rd("/sys/class/power_supply/battery/capacity").strip() or "?"
+    raw = rd("/sys/class/power_supply/sc27xx-fgu/voltage_ocv").strip()
+    ocv_mv = None
+    try:
+        uv = int(raw)
+    except (TypeError, ValueError):
+        uv = None
+    if uv is not None and 3000000 <= uv <= 4500000:
+        ocv_mv = uv / 1000.0
+    stopped = rd("/tmp/run/e5-charge/stopped").strip()
+    reason = rd("/tmp/run/e5-charge/reason").strip()
+    if stopped == "1":
+        charge_state = "stopped(%s)" % (reason or "unknown")
+    else:
+        charge_state = "charging(none)"
+    if ocv_mv is None:
+        return ("cap=%s%% ocv=?V(~?%%) e5-charge=%s" % (cap, charge_state),
+                None, None, charge_state)
+    pct = ocv_to_pct(ocv_mv)
+    ocv_int = int(round(ocv_mv))
+    pct_r = round(pct, 1)
+    return ("cap=%s%% ocv=%.2fV(~%.1f%%) e5-charge=%s" % (cap, ocv_mv / 1000.0, pct_r, charge_state),
+            ocv_int, pct_r, charge_state)
+
+
+def check_fourpieces():
+    missing = []
+    if not (os.path.isfile("/usr/bin/xdg-dbus-proxy") and os.access("/usr/bin/xdg-dbus-proxy", os.X_OK)):
+        missing.append("/usr/bin/xdg-dbus-proxy")
+    for p in ("/etc/e5/usb-rndis", "/etc/e5/usb-rndis/install.sh", "/etc/e5/usb-rndis/usb-rndis.sh"):
+        if not os.path.exists(p):
+            missing.append(p)
+    if not (os.path.isfile("/opt/e5/android/vendor/build.prop")
+            and os.path.isfile("/opt/e5/android/vendor/bin/modem_control")
+            and os.access("/opt/e5/android/vendor/bin/modem_control", os.X_OK)):
+        missing.append("/opt/e5/android/vendor/{build.prop,bin/modem_control}")
+    fw_missing = [f for f in FW_REQUIRED if not os.path.isfile("/lib/firmware/" + f)]
+    if fw_missing:
+        missing.append("firmware missing: " + ",".join(fw_missing))
+    ok = not missing
+    detail = "xdg-dbus-proxy/usb-rndis/android-vendor/固件 %d/%d 齐全" % (len(FW_REQUIRED) - len(fw_missing), len(FW_REQUIRED))
+    if missing:
+        detail = "缺失: " + "; ".join(missing)
+    return {
+        "name": "fourpieces",
+        "title": "重装 4 件套",
+        "ok": ok,
+        "detail": detail,
+        "big_backup_hint": "大固件单独备份：E5_BACKUP_BIG=1 sh backup-e5.sh（/opt/e5/android ~709 MB，/lib/firmware ~9 MB 不进日常配置包）",
+    }
+
+
+def proc_list():
+    out = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            raw = open("/proc/%s/cmdline" % name, "rb").read()
+        except OSError:
+            continue
+        args = [x.decode("utf-8", "replace") for x in raw.split(b"\x00") if x]
+        if args:
+            out.append((int(name), args))
+    return out
+
+
+def _tail_nonempty_line(path, max_bytes=4096):
+    """只读文件尾部最后一行非空内容。"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    lines = [ln for ln in data.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def stream_power_csv(now):
+    """核验 /root/e5-power.csv：15 列、epoch 新鲜（<=300s）、usb/cc_mah 合法。"""
+    path = "/root/e5-power.csv"
+    if not os.path.isfile(path):
+        return ["power_csv missing"], "power_csv=missing"
+    p = _tail_nonempty_line(path).split(",")
+    if len(p) != 15:
+        return ["power_csv cols=%d!=15" % len(p)], "power_csv=cols%d" % len(p)
+    try:
+        t = int(p[0])
+        float(p[14])
+    except (TypeError, ValueError):
+        return ["power_csv bad row"], "power_csv=bad"
+    age = max(0.0, now - t)
+    errs = []
+    if age > 300:
+        errs.append("power_csv stale %.0fs>300s" % age)
+    if p[9] not in ("0", "1"):
+        errs.append("power_csv usb=%r" % p[9])
+    return errs, "power_csv=15col age=%.0fs" % age
+
+
+def stream_powermon_csv(now):
+    """核验 /tmp/powermon/samples.csv：12 列、epoch 新鲜（<=300s）、字段合法。"""
+    path = "/tmp/powermon/samples.csv"
+    if not os.path.isfile(path):
+        return ["powermon_csv missing"], "powermon_csv=missing"
+    raw = _tail_nonempty_line(path)
+    p = raw.split(",")
+    if len(p) != 12:
+        return ["powermon_csv cols=%d!=12" % len(p)], "powermon_csv=cols%d" % len(p)
+    try:
+        t = int(p[0])
+        int(p[1])
+        int(p[2])
+        int(p[3])
+        int(p[10])
+    except (TypeError, ValueError):
+        return ["powermon_csv bad row"], "powermon_csv=bad"
+    for idx, name in ((4, "plugged"), (5, "screen"), (6, "hotspot"),
+                      (7, "saver"), (11, "held")):
+        if p[idx] not in ("0", "1"):
+            return ["powermon_csv %s=%r" % (name, p[idx])], "powermon_csv=bad"
+    if p[8] != "":
+        try:
+            float(p[8])
+        except (TypeError, ValueError):
+            return ["powermon_csv bad battery"], "powermon_csv=bad"
+    if p[9] != "" and not p[9].lstrip("-").isdigit():
+        return ["powermon_csv bad fgu"], "powermon_csv=bad"
+    age = max(0.0, now - t)
+    errs = []
+    if age > 300:
+        errs.append("powermon_csv stale %.0fs>300s" % age)
+    return errs, "powermon_csv=12col age=%.0fs" % age
+
+
+def check_daemons():
+    procs = proc_list()
+    found = {}
+    missing = []
+    for name, matcher in DAEMONS:
+        pids = sorted(p for p, args in procs if matcher(args))
+        found[name] = pids
+        if not pids:
+            missing.append(name)
+    pid_bad = []
+    pid_detail = {}
+    for daemon, path in PIDFILES.items():
+        txt = rd(path).strip()
+        try:
+            pidv = int(txt)
+        except ValueError:
+            pidv = None
+        pid_detail[daemon] = pidv
+        if pidv is None or pidv not in found.get(daemon, []):
+            pid_bad.append("%s(%s=%r vs %s)" % (daemon, path, txt, found.get(daemon)))
+    multi = [n for n, p in found.items() if len(p) > 1]
+    legacy = sorted(p for p, args in procs
+                    if any(x.endswith("/plugins/powermon/service.sh") for x in args))
+    marker_raw = rd(UNIFIED_MARKER).strip()
+    try:
+        marker_pid = int(marker_raw)
+    except (TypeError, ValueError):
+        marker_pid = None
+    ps_pids = found.get(POWERSAM_NAME, [])
+    marker_ok = marker_pid is not None and marker_pid in ps_pids
+    ok = not missing and not pid_bad and not multi and not legacy and marker_ok
+    detail = "%d/%d 存活: " % (len(DAEMONS) - len(missing), len(DAEMONS)) + ",".join(
+        "%s=%s" % (n, found[n][0] if found[n] else "-") for n, _ in DAEMONS)
+    if missing:
+        detail = "缺失: " + ",".join(missing) + "; " + detail
+    if multi:
+        detail = "重复实例: " + ",".join(multi) + "; " + detail
+    if legacy:
+        detail = "残留独立 powermon/service.sh: %s; " % ",".join(str(p) for p in legacy) + detail
+    if not marker_ok:
+        detail = "unified 标记不一致(marker=%r e5-powersam=%s); " % (marker_raw, ps_pids) + detail
+    else:
+        detail += "; unified_marker=%s" % marker_pid
+    if legacy:
+        detail += "; legacy_powermon=%d" % len(legacy)
+    else:
+        detail += "; legacy_powermon=0"
+    if pid_bad:
+        detail += "; pid 不一致: " + "; ".join(pid_bad)
+    return {"name": "daemons", "title": "7 个核心守护与 pid（统一采样器）", "ok": ok,
+            "detail": detail, "pids": found, "pidfiles": pid_detail,
+            "unified_marker_pid": marker_pid, "legacy_powermon_pids": legacy}
+
+
+def check_radio_queue():
+    sims = None
+    err = ""
+    try:
+        sims = json.loads(rd("/run/t551m-sims.json") or "null")
+    except Exception as e:
+        err = repr(e)
+    radio_ok = False
+    radio_detail = ""
+    if not isinstance(sims, dict):
+        radio_detail = "无法读取 /run/t551m-sims.json %s" % err
+    else:
+        active = sims.get("active")
+        row = None
+        for s in sims.get("sims", []):
+            if s.get("slot") == active:
+                row = s
+                break
+        if not row:
+            radio_detail = "找不到激活卡槽 %r 快照" % (active,)
+        else:
+            reg = row.get("registration")
+            tech = row.get("tech")
+            label = row.get("radio_label")
+            rsrp = (row.get("signal") or {}).get("rsrp")
+            radio_ok = (row.get("present") is True and reg in ("home", "roaming")
+                        and tech == "5gnr" and "5G SA" in (label or "") and rsrp is not None)
+            radio_detail = "slot=%s reg=%s tech=%s label=%s rsrp=%s" % (active, reg, tech, label, rsrp)
+    qdir = "/etc/unisoc-modem/forward/queue"
+    try:
+        pending = len([n for n in os.listdir(qdir) if not n.startswith(".")])
+    except OSError:
+        pending = -1
+    log_ok = os.path.isfile("/etc/unisoc-modem/forward/delivery.log")
+    queue_ok = pending == 0 and log_ok
+    queue_detail = "pending=%s delivery.log=%s" % (pending, "ok" if log_ok else "missing")
+    ok = radio_ok and queue_ok
+    return {"name": "radio_queue", "title": "5G SA 与转发队列", "ok": ok,
+            "detail": "radio[%s] %s; queue[%s]" % ("PASS" if radio_ok else "FAIL", radio_detail,
+                                                  "PASS" if queue_ok else "FAIL") + " " + queue_detail}
+
+
+def check_patches_summary():
+    ver = rd("/etc/e5/mms/.deployed-version").strip()
+    ver_ok = bool(re.fullmatch(r"\d+\.\d+\.\d+", ver))
+    bad = []
+    for name, path, needle in PATCH_MARKERS:
+        if needle not in rd(path):
+            bad.append(name)
+    summ = None
+    summ_err = []
+    age = None
+    try:
+        summ = json.loads(rd("/tmp/e5-power-summary.json") or "null")
+    except Exception as e:
+        summ_err.append("json:%r" % (e,))
+    if not isinstance(summ, dict):
+        summ_err.append("missing")
+    else:
+        upd = summ.get("updated")
+        if isinstance(upd, (int, float)):
+            age = max(0.0, time.time() - upd)
+            if age > 300:
+                summ_err.append("stale %.0fs>300s" % age)
+        else:
+            summ_err.append("no updated")
+        cr = summ.get("cc_range")
+        need = ("ma", "mw", "hours", "delta_cc_mah", "v_avg_mv", "cc0", "cc1", "t0", "t1", "is_current")
+        if not isinstance(cr, dict) or any(k not in cr for k in need):
+            summ_err.append("cc_range missing fields")
+        spec = summ.get("battery_spec")
+        need_spec = ("rated_mah", "rated_wh", "nominal_v", "design_mah", "usable_mah",
+                     "calib_segments", "usable_wh", "full_days", "window_80_20_days")
+        if not isinstance(spec, dict) or any(k not in spec for k in need_spec):
+            summ_err.append("battery_spec missing fields")
+        elif spec.get("rated_mah") != 3000 or not isinstance(spec.get("usable_mah"), (int, float)):
+            summ_err.append("battery_spec invalid")
+    batt_detail, ocv_mv, ocv_pct, charge_state = battery_ocv_detail()
+    usable_mah = None
+    temp_c = None
+    if isinstance(summ, dict):
+        spec = summ.get("battery_spec")
+        if isinstance(spec, dict):
+            usable_mah = spec.get("usable_mah")
+        bo = summ.get("battery_ocv")
+        if isinstance(bo, dict):
+            temp_c = bo.get("temp_c")
+    if temp_c is None:
+        try:
+            temp_c = round(int(rd("/sys/class/power_supply/sc27xx-fgu/temp").strip()) / 10.0, 1)
+        except (TypeError, ValueError):
+            temp_c = None
+    now_ts = time.time()
+    stream_errs = []
+    stream_desc = ["summary=%s" % ("ok" if (isinstance(summ, dict) and not summ_err) else "err")]
+    for fn in (stream_power_csv, stream_powermon_csv):
+        try:
+            errs, desc = fn(now_ts)
+        except Exception as e:
+            errs, desc = ["%s error %r" % (fn.__name__, e)], fn.__name__ + "=err"
+        stream_errs.extend(errs)
+        stream_desc.append(desc)
+    ok = ver_ok and not bad and not summ_err and not stream_errs
+    detail = "version=%s markers=%d/%d" % (ver or "?", len(PATCH_MARKERS) - len(bad), len(PATCH_MARKERS))
+    if bad:
+        detail += " missing_markers=" + ",".join(bad)
+    if summ_err:
+        detail += " summary=" + ",".join(summ_err)
+    else:
+        cr = summ.get("cc_range")
+        detail += " summary_age=%.1fs cc_range=%s mA/%s mW/%s h%s" % (
+            age if age is not None else -1, cr.get("ma"), cr.get("mw"), cr.get("hours"),
+            " current" if cr.get("is_current") else " last")
+    temp_s = "?" if temp_c is None else "%.1f" % temp_c
+    temp_flag = ""
+    if temp_c is not None and temp_c < 20.0:
+        temp_flag = "(<20°C 低温偏差)"
+    elif temp_c is not None and temp_c > 35.0:
+        temp_flag = "(>35°C 高温偏差)"
+    detail += "; " + batt_detail + "; usable=%s/3000mAh temp=%s°C%s" % (
+        usable_mah if usable_mah is not None else "?", temp_s, temp_flag)
+    detail += "; streams[" + " ".join(stream_desc) + "]"
+    if stream_errs:
+        detail += " stream_err=" + ",".join(stream_errs)
+    return {"name": "patches_summary", "title": "部署版本/补丁标记/摘要鲜度", "ok": ok, "detail": detail,
+            "version": ver, "markers_missing": bad, "summary_age_s": age,
+            "battery_detail": batt_detail, "ocv_mv": ocv_mv, "ocv_pct": ocv_pct,
+            "usable_mah": usable_mah, "temp_c": temp_c, "e5_charge_state": charge_state,
+            "stream_errors": stream_errs}
+
+
+def check_mount():
+    mnt = None
+    for line in rd("/proc/mounts").splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[1] == "/mnt/e5-data":
+            mnt = p
+            break
+    if not mnt:
+        return {"name": "mount", "title": "/mnt/e5-data 挂载态", "ok": False,
+                "detail": "未挂载 /mnt/e5-data"}
+    opts = mnt[3]
+    state = "ro" if opts.split(",")[0] == "ro" or "ro" in opts.split(",") else "rw"
+    e5linux = os.path.isdir("/mnt/e5-data/e5linux")
+    return {"name": "mount", "title": "/mnt/e5-data 挂载态", "ok": True,
+            "detail": "%s %s (%s) e5linux=%s" % (mnt[0], mnt[2], state, "yes" if e5linux else "no"),
+            "fstype": mnt[2], "mode": state}
+
+
+def main():
+    checks = []
+    for fn in (check_fourpieces, check_daemons, check_radio_queue, check_patches_summary, check_mount):
+        try:
+            checks.append(fn())
+        except Exception as e:
+            checks.append({"name": fn.__name__, "title": fn.__name__, "ok": False,
+                           "detail": "检查异常: %r" % (e,)})
+    passed = sum(1 for c in checks if c.get("ok"))
+    result = {
+        "ok": passed == len(checks),
+        "checked_at": int(time.time()),
+        "passed": passed,
+        "total": len(checks),
+        "checks": checks,
+    }
+    if "--json" in sys.argv:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for c in checks:
+            print("[%s] %s: %s" % ("PASS" if c.get("ok") else "FAIL", c.get("title"), c.get("detail")))
+            if c.get("big_backup_hint"):
+                print("       提示: " + c["big_backup_hint"])
+        print("RESULT: %s (%d/%d)" % ("PASS" if result["ok"] else "FAIL", passed, len(checks)))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

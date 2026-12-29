@@ -96,6 +96,7 @@ if [ -f "$SRCDIR/files/powersave.sh" ] && [ -f "$SRCDIR/files/data-ondemand.sh" 
 	cp "$SRCDIR/files/e5-deepsleep" /etc/e5/power/e5-deepsleep && chmod 755 /etc/e5/power/e5-deepsleep
 	cp "$SRCDIR/files/e5-deepsleep.init" /etc/e5/power/e5-deepsleep.init && chmod 755 /etc/e5/power/e5-deepsleep.init
 	# v1.0.12：功耗采样器源件放 /etc/e5/power/，由 power/install.sh 第 6 段铺回并建 S98 自启
+	# Wave 2 起同一 e5-powersam 进程统一接管 powermon 12 列采样（powermon.unified）
 	if [ -f "$SRCDIR/files/e5-powersam" ] && [ -f "$SRCDIR/files/e5-powersam.init" ]; then
 		cp "$SRCDIR/files/e5-powersam" /etc/e5/power/e5-powersam && chmod 755 /etc/e5/power/e5-powersam
 		cp "$SRCDIR/files/e5-powersam.init" /etc/e5/power/e5-powersam.init && chmod 755 /etc/e5/power/e5-powersam.init
@@ -152,6 +153,51 @@ if [ -f "$SRCDIR/files/patch-screen.py" ]; then
 	cp "$SRCDIR/files/patch-screen.py" "$TARGET/patch-screen.py" && chmod 755 "$TARGET/patch-screen.py"
 	python3 "$TARGET/patch-screen.py" || say "信息屏补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/screen）"
 fi
+if [ -f "$SRCDIR/files/patch-opt2.py" ]; then
+	cp "$SRCDIR/files/patch-opt2.py" "$TARGET/patch-opt2.py" && chmod 755 "$TARGET/patch-opt2.py"
+	python3 "$TARGET/patch-opt2.py" || say "信息屏 opt2 补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/opt2-orig）"
+fi
+if [ -f "$SRCDIR/files/patch-upgrade.py" ]; then
+	cp "$SRCDIR/files/patch-upgrade.py" "$TARGET/patch-upgrade.py" && chmod 755 "$TARGET/patch-upgrade.py"
+	python3 "$TARGET/patch-upgrade.py" || say "升级页只读回退补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/upgrade）"
+fi
+if [ -f "$SRCDIR/files/patch-powermon.py" ]; then
+	cp "$SRCDIR/files/patch-powermon.py" "$TARGET/patch-powermon.py" && chmod 755 "$TARGET/patch-powermon.py"
+	python3 "$TARGET/patch-powermon.py" || say "功率监测 cc_mah 补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/powermon）"
+fi
+if [ -f "$SRCDIR/files/patch-charge.py" ]; then
+	cp "$SRCDIR/files/patch-charge.py" "$TARGET/patch-charge.py" && chmod 755 "$TARGET/patch-charge.py"
+	python3 "$TARGET/patch-charge.py" || say "充电 OCV 双保险补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/step2-20261227/）"
+fi
+if [ -f "$SRCDIR/files/patch-webopt.py" ]; then
+	cp "$SRCDIR/files/patch-webopt.py" "$TARGET/patch-webopt.py" && chmod 755 "$TARGET/patch-webopt.py"
+	python3 "$TARGET/patch-webopt.py" || say "信息屏 Web 轮询/只读预览补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/webopt-20261229/）"
+fi
+if [ -f "$SRCDIR/files/patch-plugins-sync.py" ]; then
+	cp "$SRCDIR/files/patch-plugins-sync.py" "$TARGET/patch-plugins-sync.py" && chmod 755 "$TARGET/patch-plugins-sync.py"
+	python3 "$TARGET/patch-plugins-sync.py" || say "插件同步单一真源补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/webopt-w1-20261229/）"
+fi
+if [ -f "$SRCDIR/files/patch-plugin-safety.py" ]; then
+	cp "$SRCDIR/files/patch-plugin-safety.py" "$TARGET/patch-plugin-safety.py" && chmod 755 "$TARGET/patch-plugin-safety.py"
+	python3 "$TARGET/patch-plugin-safety.py" || say "插件安装安全补丁未完成，见上面的输出（原文件已备份在 /root/e5-backup/webopt-w1-20261229/）"
+fi
+# Wave 2 统一采样器：停用独立 powermon 服务（保留 service.sh 以便回退）
+if grep -q 'powermon\.unified' /etc/e5/power/e5-powersam 2>/dev/null && [ -x /etc/init.d/powermon ]; then
+	/etc/init.d/powermon stop >/dev/null 2>&1 || true
+	/etc/init.d/powermon disable >/dev/null 2>&1 || true
+	ubus call service delete '{"name":"powermon"}' >/dev/null 2>&1 || true
+	rm -f /etc/rc.d/S*powermon
+	say "独立 powermon 采样服务已停用（由 e5-powersam 统一接管）"
+fi
+if [ -x /etc/init.d/e5-charge ] && ps w | grep -q '[e]5-charge'; then
+	/etc/init.d/e5-charge restart >/dev/null 2>&1 || true
+	say "充电服务已重启加载 OCV 停充策略"
+fi
+if [ -f "$SRCDIR/files/e5-healthcheck" ]; then
+	cp "$SRCDIR/files/e5-healthcheck" "$TARGET/e5-healthcheck" && chmod 755 "$TARGET/e5-healthcheck"
+	cp "$TARGET/e5-healthcheck" /usr/sbin/e5-healthcheck && chmod 755 /usr/sbin/e5-healthcheck
+	say "体检脚本已部署 /usr/sbin/e5-healthcheck"
+fi
 
 # 转发面板：只是 e5-forward 的状态视图，装在 /etc 下（升级不清），
 # plugin link 会把目录链到 web root；卸载只删目录，不动转发配置。
@@ -181,7 +227,7 @@ if [ "$BACKFILL" = "1" ]; then
 fi
 
 # 信息屏补丁与新面板要重载 uhttpd 的 ucode handler 才生效（屏幕会黑一下再回来）
-if [ -f "$TARGET/patch-screen.py" ] || [ -d /etc/e5-infoscreen/plugins/forward ]; then
+if [ -f "$TARGET/patch-screen.py" ] || [ -f "$TARGET/patch-opt2.py" ] || [ -f "$TARGET/patch-powermon.py" ] || [ -f "$TARGET/patch-webopt.py" ] || [ -d /etc/e5-infoscreen/plugins/forward ]; then
 	say "重启信息屏以加载补丁（约 5 秒）…"
 	/etc/init.d/e5-infoscreen restart >/dev/null 2>&1 || true
 fi

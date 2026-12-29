@@ -3,7 +3,9 @@
 最终版本，从一台实机（E5 / UMS9621 / `6.18.54-e5-sleep16`）的部署中逐步修正而来。
 早期迭代号（1.0.0 / 1.0.1 / 1.0.2）已从仓库撤销，其修复内容都并入本版本，不再单独发布。
 
-## 未发布 — PC 侧部署工具（2026-11-20，不进 dist）
+## 1.0.14 — 2026-12-29
+
+### PC 侧部署工具（2026-11-20，不进 dist）
 
 `tools/` 下的东西只给电脑用，不装到设备，所以不占补丁版本号，也不进 `package.sh` 清单。
 
@@ -21,6 +23,190 @@
   补丁包平铺在根目录，解压到桌面或 U 盘双击即用。
 
 实测：双击入口从启动到装完自检 5.8 s；解压到独立目录复测 4.7 s，三个核心文件 md5 全对。
+
+### 批次 A：唤醒减噪与 opt2 纳管（2026-12-27）
+
+- **转发补丁 v4（`patch-forward.py`）**：投递前 DNS 解析失败时按网络状态区分原因——
+  `sipa_eth0` 未 up 或无默认路由记 `wan_offline`（加入 `retryable` 与结果码白名单），
+  有默认路由仍解析失败才记 `invalid_destination`，消除断网期间每条短信的伪「目标无效」告警；
+  `enqueue_retry` 成功写队列文件后向 `/run/e5-data-ondemand.pid` 发 `SIGUSR1` 即时唤醒拨号守护。
+- **按需拨号守护（`data-ondemand.sh`）**：启动写 `/run/e5-data-ondemand.pid`，退出清理；
+  等待改为可被 `SIGUSR1` 立即打断（日志记唤醒耗时线索）；空闲循环的队列计数/链路状态/
+  计时改为纯 shell 内建（glob、`read`、`/proc/uptime`），消除每轮 `date`/`ls|wc|tr`/`cat`
+  子进程 fork；保留 `MU300_FORCE_RETRY=1` 与 90 s 空闲挂断策略。
+- **深睡门禁防抖（`e5-deepsleep`）**：背光 `>0 -> 0` 后新增 `SCREEN_SETTLE`（默认 3 s，
+  `ED_SCREEN_SETTLE` 可调）等待显示/驱动收尾再首次挂起，且仅在该次熄屏生效，
+  持续深睡无额外开销；降低紧邻亮屏的 `EBUSY` 重试。
+- **信息屏 opt2 纳管（`patch-opt2.py`）**：把实机手工改动收进发布包与 S19 自愈——
+  `api.uc` 熄屏缓存 TTL 300 s（亮屏 `MODEM_TTL` 10 s，修正过期注释）；
+  `t551m-sim-status` 亮屏 5 s / 熄屏 60 s，熄屏背光探测由 2 s 放宽至 10 s。
+  兼容原厂与已手工 opt2 版本，接入 `install.sh`、`install-core.sh` 与 `uninstall.sh` 回滚。
+- **转发面板**：`forward-plugin/backend.uc` 增加 `wan_offline` 中文映射「网络未连接」。
+
+### 批次 B：升级页只读回退 + cc_mah 真实均流 + 一键体检（2026-12-27）
+
+- **升级页只读修复（`patch-upgrade.py`）**：`/usr/libexec/e5-upgrade` 的 `prepare`
+  改为真实探测工作目录可写（创建/删除 `.e5-write-probe.$$`）；`/mnt/e5-data/e5linux/upgrade`
+  不可写时自动回退 `/root/.e5-upgrade`，输出 JSON 带 `fallback` 与回退原因 `note`；
+  回退路径也不可写时返回明确只读错误；选定目录写入 `/tmp/run/e5-upgrade/work` 供后续步骤沿用。
+- **`cc_mah` 真实区间均流（`e5-powersam` + `patch-powermon.py`）**：
+  - `e5-powersam` 保持 `/root/e5-power.csv` 格式不变，每次采样后原子写
+    `/tmp/e5-power-summary.json`（`cc_range`: `ma/mw/hours/delta_cc_mah/v_avg_mv/cc0/cc1/t0/t1/is_current`，
+    只按 `cc_mah` 差分 + `epoch`，不用 `charge_counter`/`cap_*`）；标签改为无手动覆盖时按
+    `usb` 自动写 `auto-unplugged`/`auto-plugged`（手动覆盖用 `/root/e5-power.tag.manual`），历史 CSV 不改写。
+  - `powermon` 后端 `status()` 只读该摘要输出 `cc_range`（缺文件为 null）；信息屏卡片与 LuCI
+    新增「`cc_mah` 拔线均流」（插线时标注「上次拔线」），原指标保留不破版；LuCI 插件源件与
+    已安装页面同步打补丁，避免 `ensure_installed()` 覆盖。
+- **一键只读体检（`e5-healthcheck`）**：部署 `/usr/sbin/e5-healthcheck`，支持人类可读摘要与
+  `--json`；核验重装 4 件套、8 个核心守护与 pid、5G SA 与转发队列、部署版本/A+B 补丁标记/
+  `/tmp/e5-power-summary.json` 鲜度、`/mnt/e5-data` 挂载态。
+- **备份与打包配套**：`backup-e5.sh` 纳入 `/usr/share/e5-infoscreen`、更新后的
+  `e5-upgrade`/`t551m-sim-status`/`e5-charge`/`e5-healthcheck` 与 `e5-power.tag`；
+  大文件（`/opt/e5/android` 约 708.5 MB、`/lib/firmware` 约 8.7 MB）默认不进日常包，
+  需单独执行 `E5_BACKUP_BIG=1 sh backup-e5.sh`。`package.sh`/`install.sh`/`install-core.sh`/
+  `uninstall.sh` 覆盖批次 A+B 全部新增文件与回滚。
+
+### 步骤 2：充电 OCV 双保险 + 短插拔回退 + 体检 OCV 展示（2026-12-27）
+
+- **`e5-charge` OCV 双保险停充（`patch-charge.py`）**：新增幂等补丁，读取
+  `/sys/class/power_supply/sc27xx-fgu/voltage_ocv`（有效 3000–4500 mV）与 UCI
+  `e5-charge.main.stop_ocv_mv`（默认 4053 mV=本机 DTB 80%）/`start_ocv_mv`
+  （默认 3585 mV=20%）；停充在 `battery/capacity >= stop` 或有效 OCV 连续 2 轮
+  `>= stop_ocv_mv` 时触发，原因写 `/tmp/run/e5-charge/reason`（`cap`/`ocv`）；
+  恢复满足 `cap <= start` 且无有效高 OCV（无效或 `< stop_ocv_mv-100`），或有效 OCV
+  连续 2 轮 `<= start_ocv_mv`；`block` 与 `full_once=1` 原有优先逻辑保留；参数设 0 关闭。
+  补丁含 `--revert`，接入 `install.sh`、`install-core.sh`、`uninstall.sh` 与 `package.sh`。
+- **`e5-powersam` 短插拔单样本回退**：`build_summary()` 从尾部向前搜索 `usb==0`
+  连续段，跳过不足 2 个样本或 `Δt<=0` 的短插拔噪声段，回退到最近一个有效段
+  （`>=2` 样本且 `Δt>0`），避免短暂拔插导致 `cc_range=null` 与体检误报。
+- **`e5-healthcheck` 真实 OCV 电量展示**：内置本机 DTB `ocv-capacity-table-0`
+  0%–100% 表做线性插值，输出
+  `cap=XX% ocv=XXXXmV(~XX.X%) e5-charge=stopped/charging(reason)`；
+  `PATCH_MARKERS` 增加 `charge_ocv`（`e5-charge-ocv-guard-v1`）核验。
+
+### 信息屏/LuCI 真实 OCV 电量 + 转发顶层结果修复（2026-12-27）
+
+- **`e5-powersam` 摘要新增 `battery_ocv`**：原子写 `/tmp/e5-power-summary.json` 时附带
+  `ocv_mv`、`ocv_pct`（本机 DTB 0%–100% OCV 表线性插值）、`cap_pct`、`stopped`、
+  `reason`、`stop_ocv_mv`（UCI 缺省 4053）；`/root/e5-power.csv` 列格式与 `cc_range`
+  完全不变，旧 `cc_range` 短插拔回退逻辑保留。
+- **`patch-powermon.py` 透出真实 OCV 与停充态**：兼容旧版 `e5-cc-range` 平滑幂等升级，
+  保留 `--revert`；`backend.uc` 返回 `battery_ocv`（缺省 `null`）；信息屏
+  `powermon-card.js` 与双份 LuCI `index.js` 新增一行
+  `OCV 4188 mV (~91.4%) · 已停充(ocv)`（充电中显示充电态与阈值），两份 LuCI 保持同内容。
+- **转发顶层 `last_result` 修复（`patch-forward.py` v5 + `forward-plugin/backend.uc`）**：
+  `sms-forward` 队列补发成功分支回写 `write_result "$DELIVER_RESULT" "$power_last_result"`
+  （从旧 `e5-forward-queue-v4` 平滑升级、保留 v4 标记兼容体检）；`backend.uc` 顶层
+  `last_result` 优先取最新 SMS/test 历史，再取运行态，最后回退解析 `delivery.log`
+  最新结果（重启后 `/run` 结果被清空也能显示上次成功），补发成功后立即返回
+  `sent / 成功`。
+
+### 电池算法修正 1+2+3（2026-12-28）
+
+- **容量/能量口径统一（`e5-powersam` + `patch-powermon.py`）**：DTB/sysfs
+  `charge-full-design` 为 3082mAh，但近 3 段完整长拔线（`usb==0`、≥6h、|Δcc_mah|≥100、
+  |Δcap_fgu|≥50、单段等效容量 1800–3300mAh）中位实测约 2939mAh，与铭牌
+  `3000mAh / 11.4Wh` 更接近。`battery_spec` 新增额定/设计/校准 `usable_mah`、
+  `usable_wh`、`full_days`、`window_80_20_days`；`backend.capacity_mah()` 优先使用
+  `usable_mah`（缺省 3000），`sleeps()`、续航与 "满电可用" 自动改用可用容量，
+  不再按 3082mAh 高估约 4.4%。
+- **充电预测改用真实 SOC（`patch-powermon.py`）**：`session.pct_per_hour` 优先按
+  `fgu/10`，`full_minutes` 改用真实 SOC（优先 `battery_ocv.ocv_pct`，回退 `fgu/10`）
+  + `usable_mah`，并新增 `stop80_minutes`（距 80% 停充耗时）与 `soc_source`；
+  信息屏与 LuCI 标注原 `battery%` 为「系统显示」、突出真实 OCV%，展示额定
+  `3000mAh / 11.4Wh`、校准 `usable_mah`、满电/80→20% 可用天数与预计充满/停充时间；
+  双份 LuCI `index.js` 保持同 MD5，不再单独读取 `charge_full_design`。
+- **低温偏差提示与 0.5mV 对齐（`e5-powersam`、`e5-healthcheck`、`patch-charge.py`）**：
+  `battery_ocv` 新增 `temp_c`/`temp_warn`（`<20°C` 或 `>35°C` 为 true）；
+  `e5-healthcheck` 摘要补充 `usable=XXXX/3000mAh` 与 `temp=XX.X°C`（低温标注）并校验
+  `battery_spec` 字段；`patch-charge.py` 兼容 v1 平滑升级，`read_ocv_mv()` 改为
+  `$(((v + 500) / 1000))` 与 Python `round()` 对齐，`stop_ocv_mv=4053` /
+  `start_ocv_mv=3585` 安全阈值保持不变，保留 `--revert` 与幂等。
+
+### 电压展示统一为 V（2026-12-29）
+
+- **信息屏/LuCI 电压单位统一（`patch-powermon.py`）**：`powermon-card.js` 与双份
+  LuCI `index.js` 中所有面向人眼的 `mV` 文案统一改为
+  `(mv / 1000).toFixed(2) + ' V'`（如 `OCV 3.91 V (~66.0%)`、停充阈值 `4.05 V`、
+  均压 `3.94 V`）；底层 JSON 字段 `ocv_mv`、`stop_ocv_mv`、`v_avg_mv` 保持兼容不变。
+  补丁兼容从已部署 `e5-alg-v2` 平滑幂等升级，保留 `--revert`，双份 LuCI `index.js`
+  继续保持同 MD5。
+- **体检电压输出（`e5-healthcheck`）**：人类可读摘要由 `ocv=XXXXmV(...)` 改为
+  `ocv=X.XXV(...)`（如 `ocv=3.91V(~66.0%)`，缺失时 `?V`）；`--json` 字段
+  `ocv_mv` 仍为毫伏整数，保持兼容。
+- **备份**：实机改前原件备份至 `/root/e5-backup/volt-unit-20261229/`，含
+  `MANIFEST.md5` 与 `restore.sh`；重启 `e5-infoscreen` 生效，不修改内核或分区。
+
+### 信息屏轮询瘦身与 ?viewer=1 只读预览（2026-12-29）
+
+- **轮询间隔减负（`patch-webopt.py`）**：`app.js` 的 `POLL_AWAKE` 由 `2000`
+  改为 `4000`（亮屏 `ucode` 子进程轮询减半），`POLL_BLANK` 由 `5000` 改为
+  `15000`（暗屏轮询减 67%）；只改两个常量定义，`hotspotdata` 的
+  `poll-patch` 块与 `hotspotdataBlankPoll() : POLL_AWAKE` 锚点保持原样，
+  不触碰短信独立唤醒链路。
+- **`?viewer=1` 官方只读预览（`index.html`）**：在 `<head>` 最前注入极简保护脚本，
+  仅当 URL 查询串含 `viewer=1` 时拦截 `POST /api/backlight`、`/api/key`、
+  `/api/vibrate`、`/api/volume`，并将 `/api/status` 的 `screen.lock_enabled=false`、
+  `idle=0`、`touch=true`、`awake=true`；实体屏访问 `/` 不带参数时立即返回、零介入。
+- **静态防缓存**：`powermon-card.js` 引用补 `?v=20261229` query 参数。
+- **幂等与回滚**：新增 `files/patch-webopt.py`，兼容重复执行，保留 `--revert`；
+  已接入 `install.sh`、`install-core.sh`（S19 开机自愈）、`uninstall.sh` 与
+  `package.sh`；原件备份在 `/root/e5-backup/webopt-20261229/`。
+  未改动 `ensure_installed` 机制、两套功率采样器、插件商店及内核/分区。
+
+### Wave 1：插件单一真源与安装安全加固（2026-12-29）
+
+- **LuCI view 单一真源软链（`patch-plugins-sync.py`）**：实测 OpenWrt uhttpd
+  对 `/www/luci-static/resources/view/` 下的软链（指向插件源件）HTTP/HTTPS
+  均返回 200；将 `powermon/index.js`、`e5-navbar/navigation.js`、
+  `e5-webapps/{apps,screen}.js` 四个 view 改为指向插件源件的软链；
+  `powermon/navbar/webapps` 的 `ensure_installed`/`luci_ensure` 增加
+  `e5-plugins-sync-v1` 守卫：源与目标内容一致时直接跳过（不写文件、不清
+  `/tmp/luci-*`、不 `rpcd reload`、不重启采样器），仅 view JS 变化也不触发
+  `rpcd reload`/清菜单缓存；保留 `--revert`。
+- **`patch-powermon.py` 软链兼容**：检测到目标 LuCI view 为指向源件的单一
+  真源软链时跳过写入且不备份/不破坏软链；`--revert` 跳过软链恢复（由源件
+  恢复负责），避免与单一真源打架。
+- **插件安装器安全加固（`patch-plugin-safety.py`）**：升级/覆写/移除前自动
+  备份原插件目录与 www 链接至 `/root/e5-backup/webopt-w1-20261229/plugin-backup/`；
+  复制/改权/替换/链接/收尾任一步失败自动回滚并返回非零；tar 解包前复检条目
+  类型（拒绝软链/硬链/设备等特殊文件）、绝对路径/`..` 与解包大小上限，解包后
+  再次校验仅普通文件与目录；支持可选 `<package>.sha256` 与 `EXPECT_SHA256`
+  校验；商店 `do_get` 继续按索引 SHA-256 + `EXPECT_ID` 兼容安装。
+- **接入**：两份新补丁已加入 `install.sh`、`files/install-core.sh`（S19 自愈）、
+  `uninstall.sh`（先回滚软链再回滚其它补丁）与 `package.sh`；备份目录
+  `/root/e5-backup/webopt-w1-20261229/`。未改动 `powermon/service.sh` 与
+  `e5-powersam`（留给 Wave 2），未触及内核/分区、P1 冻结项与插件商店协议。
+
+### Wave 2：合并双功率采样器、统一功率数据口径（2026-12-29）
+
+- **统一采样器（`e5-powersam`，`e5-w2-unified-v1`）**：同一 Python 进程保留原
+  15 列 `/root/e5-power.csv`（60 s 周期）与 `/tmp/e5-power-summary.json`
+  （`cc_range`/`battery_ocv`/`battery_spec`）100% 兼容，同时接管 powermon 12 列
+  采样（`time,current_ma,voltage_mv,power_mw,plugged,screen,hotspot,saver,battery,fgu,sleep,held`）：
+  启动时若 `/tmp/powermon/samples.csv` 为空从 `/etc/e5/powermon/samples.csv` 恢复；
+  亮屏按 UCI `e5-plugin-powermon.settings.interval`（默认 10 s，合法 2..300）采样，
+  熄屏自动降频为 60 s 并与 `/root/e5-power.csv` 同次唤醒合并采集；每 60 行或收到
+  `SIGTERM`/`SIGINT` 时持久化到 `/etc/e5/powermon/samples.csv` 并保持
+  `MAX_LINES=26000 → 19500` 裁剪；写 `/var/run/powermon.unified`（内容为 PID）。
+- **停用独立 powermon 服务并适配 backend（`patch-powermon.py`）**：
+  `/etc/init.d/powermon` 停止/禁用、`ubus call service delete`，原
+  `powermon/service.sh` 保留以便回退；`backend.uc` 新增 `e5-w2-unified-v1`：
+  `running()` 在 unified 标记 PID 存活时返回 `true`，`ensure_installed()` 在统一
+  采样器接管期间不 enable/start/restart 独立服务（含启动窗口内按二进制标记判断），
+  `GET /api/plugins/powermon/status` 继续返回 `service: true` 与完整 30m/6h/24h
+  图表；补丁兼容从 `e5-alg-v2` + W1 平滑升级，2 次幂等，`--revert` 优先还原
+  Wave 2 前 `backend.uc`（`--revert --full` 走原全量还原）。
+- **体检脚本适配（`e5-healthcheck`）**：守护核验改为 7 个存活（`e5-powersam
+  (unified powermon)` 一进程覆盖原 8 项职能），明确核验 unified 标记 PID 与
+  `e5-powersam` 一致、独立 `powermon/service.sh` 残留为 0，并校验
+  `/root/e5-power.csv`（15 列）、`/tmp/e5-power-summary.json`、
+  `/tmp/powermon/samples.csv`（12 列）三份数据流新鲜（≤300 s）且格式合法；
+  仍然保持 5 项总检查（`RESULT: PASS (5/5)`）。
+- **接入与回滚**：`install.sh`、`files/install-core.sh`（S19 自愈停用旧服务）、
+  `uninstall.sh`（移除统一标记、重新启用独立 powermon）同步更新；改前实机备份
+  `/root/e5-backup/webopt-w2-20261229/`（含 `MANIFEST.md5` 与一键 `restore.sh`）。
+  未改动 `powermon/service.sh` 内容与双 CSV 列格式，未触及内核/分区与 P1 冻结项。
 
 ## 1.0.13 — 2026-12-25
 

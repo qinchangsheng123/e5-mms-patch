@@ -91,6 +91,32 @@ if [ "$FWD_CHANGED" = "1" ]; then
 	echo "短信转发服务已重启"
 fi
 
+# ---------- 2b. 幂等补丁（系统升级会把 /usr 换回原版，S19 早于 S95/S96 屏幕服务）----------
+for p in /etc/e5/mms/patch-screen.py /etc/e5/mms/patch-opt2.py /etc/e5/mms/patch-upgrade.py /etc/e5/mms/patch-powermon.py /etc/e5/mms/patch-charge.py /etc/e5/mms/patch-webopt.py /etc/e5/mms/patch-plugins-sync.py /etc/e5/mms/patch-plugin-safety.py; do
+	[ -f "$p" ] || continue
+	if _out=$(python3 "$p" 2>&1); then
+		case "$_out" in
+			*已打过*|*已补*|*已替换*|*跳过*) : ;;
+			*) echo "$_out" ;;
+		esac
+	else
+		echo "$(basename "$p") 执行失败：$_out"
+	fi
+done
+
+# ---------- 2c. 体检脚本（/usr/sbin 被系统升级覆盖后补回）----------
+if [ -f /etc/e5/mms/e5-healthcheck ]; then
+	cp -f /etc/e5/mms/e5-healthcheck /usr/sbin/e5-healthcheck && chmod 755 /usr/sbin/e5-healthcheck
+fi
+
+# ---------- 2d. Wave 2 统一采样器：停用独立 powermon 服务（保留原 service.sh 以便回退）----------
+if { grep -q 'powermon\.unified' /etc/e5/power/e5-powersam 2>/dev/null || grep -q 'powermon\.unified' /usr/sbin/e5-powersam 2>/dev/null; } && [ -x /etc/init.d/powermon ]; then
+	/etc/init.d/powermon stop >/dev/null 2>&1 || true
+	/etc/init.d/powermon disable >/dev/null 2>&1 || true
+	ubus call service delete '{"name":"powermon"}' >/dev/null 2>&1 || true
+	rm -f /etc/rc.d/S*powermon
+fi
+
 # ---------- 3. 本机额外扩展（装了才生效，与本补丁无关）----------
 for ext in /etc/e5/usb-rndis /etc/e5/maintenance /etc/e5/power /etc/e5/sms-sync /etc/e5/modem-guard; do
 	[ -x "$ext/install.sh" ] || continue

@@ -18,18 +18,28 @@ const RESULT_ZH = {
 	message_too_long: '内容过长', storage_failed: '存储失败',
 	source_unavailable: '来源不可用', power_unavailable: '电源不可用',
 	invalid_config: '配置错误', invalid_forward_config: '配置无效',
-	invalid_destination: '目标无效', delivery_failed: '投递失败',
+	invalid_destination: '目标无效', wan_offline: '网络未连接', delivery_failed: '投递失败',
 	smtp_auth_failed: '认证失败', service_rejected: '服务拒绝',
 	service_answer_missing: '无应答', idle: '空闲'
 };
 
 // 投递日志里的"原因=xxx"是脚本内部代号，翻译成界面能读的词。
 const REASON_ZH = {
-	invalid_destination: '目标无效', delivery_failed: '投递失败',
+	invalid_destination: '目标无效', wan_offline: '网络未连接', delivery_failed: '投递失败',
 	service_rejected: '服务拒绝', service_answer_missing: '无应答',
 	message_too_long: '内容过长', storage_failed: '存储失败',
 	source_unavailable: '来源不可用', smtp_auth_failed: '认证失败'
 };
+
+// e5-forward-last-result-v1: 从投递日志行反推结果码，用于 /run 状态被重启清空后的兜底。
+function log_result(raw) {
+	if (match(raw, /成功/) != null) return 'sent';
+	let m = match(raw, /原因=([a-z_]+)/);
+	if (m != null) return m[1];
+	if (match(raw, /放弃|失败/) != null) return 'delivery_failed';
+	if (match(raw, /已关闭/) != null) return 'disabled';
+	return null;
+}
 
 return function(ctx) {
 	function sh(cmd) {
@@ -60,12 +70,15 @@ return function(ctx) {
 		// 作为兜底给 UI 一段"最近发生了什么"。日志行拆成 {时间, 结果, 成败}，
 		// 前端按信息屏的配色给结果上色（绿=成功 / 红=失败）。
 		let log = [];
+		let logLast = null;
 		if (length(recent) == 0) {
 			let raw = sh(`tail -n 5 ${DELIVERY_LOG}`);
 			for (let line in split(raw, '\n')) {
 				if (line == '') continue;
 				let m = match(line, /^\d{4}-\d\d-\d\d (\d\d:\d\d):\d\d (.*)$/);
 				if (m == null) continue;
+				let lr = log_result(m[2]);
+				if (lr != null) logLast = lr;
 				let text = replace(m[2], /id=\d{10,}[0-9.]*\s*/, '');
 				text = replace(text, / \d{10,}[0-9.]*\s*$/, '');
 				for (let k in REASON_ZH)
@@ -77,13 +90,23 @@ return function(ctx) {
 			for (let i = length(log) - 1; i >= 0; i--) push(newest, log[i]);
 			log = newest;
 		}
+		let lastRes = null;
+		for (let h in (st.history ?? [])) {
+			if (h.kind == 'sms' || h.kind == 'test') { lastRes = h.result; break; }
+		}
+		if (lastRes == null && st.last_result != null && st.last_result != 'idle')
+			lastRes = st.last_result;
+		if (lastRes == null && logLast != null)
+			lastRes = logLast;
+		if (lastRes == null)
+			lastRes = 'idle';
 		return {
 			ok: true,
 			enabled: c.enabled === true,
 			method: c.method ?? 'webhook',
 			target,
-			last_result: st.last_result ?? 'idle',
-			last_label: RESULT_ZH[st.last_result] ?? st.last_result ?? 'idle',
+			last_result: lastRes,
+			last_label: RESULT_ZH[lastRes] ?? lastRes,
 			queue: { pending: q.pending ?? 0, limit: q.limit ?? 7 },
 			recent, log
 		};

@@ -106,14 +106,50 @@ if [ -x /etc/init.d/e5-powersam ]; then
 	/etc/init.d/e5-powersam stop >/dev/null 2>&1 || true
 	ubus call service delete '{"name":"e5-powersam"}' >/dev/null 2>&1 || true
 	/etc/init.d/e5-powersam disable >/dev/null 2>&1 || true
-	rm -f /etc/init.d/e5-powersam /usr/sbin/e5-powersam
+	rm -f /etc/init.d/e5-powersam /usr/sbin/e5-powersam /var/run/powermon.unified
 	echo "已停用功耗采样器（历史数据保留在 /root/e5-power.csv）"
 fi
 
 # v1.0.10 信息屏补丁与转发面板
+if [ -f "$TARGET/patch-plugins-sync.py" ]; then
+	python3 "$TARGET/patch-plugins-sync.py" --revert >/dev/null 2>&1 || true
+	echo "已还原插件同步单一真源补丁（LuCI view 软链 / backend.uc）"
+fi
+if [ -f "$TARGET/patch-powermon.py" ]; then
+	python3 "$TARGET/patch-powermon.py" --revert --full >/dev/null 2>&1 || true
+	echo "已还原功率监测 cc_mah 补丁（backend/card/LuCI）"
+	if [ -x /etc/init.d/powermon ]; then
+		/etc/init.d/powermon enable >/dev/null 2>&1 || true
+		/etc/init.d/powermon restart >/dev/null 2>&1 || true
+		echo "已重新启用独立 powermon 采样服务"
+	fi
+fi
+if [ -f "$TARGET/patch-charge.py" ]; then
+	python3 "$TARGET/patch-charge.py" --revert >/dev/null 2>&1 || true
+	/etc/init.d/e5-charge restart >/dev/null 2>&1 || true
+	echo "已还原充电 OCV 双保险补丁（/usr/libexec/e5-charge）"
+fi
+if [ -f "$TARGET/patch-upgrade.py" ]; then
+	python3 "$TARGET/patch-upgrade.py" --revert >/dev/null 2>&1 || true
+	echo "已还原升级页 prepare 回退补丁（/usr/libexec/e5-upgrade）"
+fi
+rm -f /usr/sbin/e5-healthcheck "$TARGET/e5-healthcheck" /tmp/e5-power-summary.json
+echo "已移除体检脚本与功率摘要"
+if [ -f "$TARGET/patch-opt2.py" ]; then
+	python3 "$TARGET/patch-opt2.py" --revert >/dev/null 2>&1 || true
+	echo "已还原信息屏 opt2（api.uc / t551m-sim-status）"
+fi
 if [ -f "$TARGET/patch-screen.py" ]; then
 	python3 "$TARGET/patch-screen.py" --revert >/dev/null 2>&1 || true
 	echo "已还原信息屏 api.uc / app.js / transport.js / calls.js（备份在 /root/e5-backup/screen）"
+fi
+if [ -f "$TARGET/patch-webopt.py" ]; then
+	python3 "$TARGET/patch-webopt.py" --revert >/dev/null 2>&1 || true
+	echo "已还原信息屏 Web 轮询瘦身与 ?viewer=1 只读预览补丁（index.html / app.js）"
+fi
+if [ -f "$TARGET/patch-plugin-safety.py" ]; then
+	python3 "$TARGET/patch-plugin-safety.py" --revert >/dev/null 2>&1 || true
+	echo "已还原插件安装器安全补丁（/usr/libexec/e5-infoscreen/plugin）"
 fi
 if [ -d /etc/e5-infoscreen/plugins/forward ]; then
 	rm -rf /etc/e5-infoscreen/plugins/forward

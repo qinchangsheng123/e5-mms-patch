@@ -1,8 +1,39 @@
 #!/usr/bin/env python3
-# e5-powersam: 定时把电源/睡眠状态追加到 CSV。
-# 目的：摆脱 dmesg(5min) / logread(15min) 环形缓冲，事后可直接算容量差与真实占空比。
+# e5-powersam: 定时把电源/睡眠状态追加到 CSV，并写轻量 cc_mah 区间均流摘要。
+# 目的：摆脱 dmesg(5min) / logread(15min) 环形缓冲，事后可直接算容量差与真实均流。
 # 用法：ED_SAM_INT 采样间隔秒；ED_SAM_OUT 输出文件；分组标签写在 /root/e5-power.tag。
+#
+# CSV 列格式保持不变：
+#   epoch,iso,tag,bt,mono,cap_fgu,cap_bat,v_uV,i_uA,usb,bl,wlan,rx,tx,cc_mah
+#
+# 每轮采样后原子写 /tmp/e5-power-summary.json（.tmp -> mv）；其中 cc_range 严格只按
+# cc_mah 差分 + epoch 计算最近一段连续 usb==0 拔线区间（不使用 charge_counter / cap_*）：
+#   ma / mw / hours / delta_cc_mah / v_avg_mv / cc0 / cc1 / t0 / t1 / is_current
+# e5-powersam-fallback-v1: 尾部最新 usb==0 段不足 2 个样本或 Δt<=0 时，向前跳过
+# 该短插拔噪声段，回退到最近一个有效 usb==0 段（>=2 样本且 Δt>0）。
+# e5-powersam-ocv-v1: summary 新增 battery_ocv（本机 DTB OCV 表插值真实电量、
+# e5-charge 停充态与 stop_ocv_mv），CSV 列与 cc_range 保持完全兼容。
+# e5-powersam-alg-v2: summary 新增 battery_spec（额定 3000mAh/11.4Wh、nominal 3.8V、
+# 校准 usable_mah、可用天数）；battery_ocv 增加 temp_c/temp_warn。
+#
+# e5-w2-unified-v1: 同一 Python 进程内接管 powermon 的 12 列采样
+# （/tmp/powermon/samples.csv：time,current_ma,voltage_mv,power_mw,plugged,screen,
+# hotspot,saver,battery,fgu,sleep,held）：
+#   - 启动时若 /tmp/powermon/samples.csv 为空，从 /etc/e5/powermon/samples.csv 恢复；
+#   - 亮屏按 UCI e5-plugin-powermon.settings.interval（默认 10 s，2..300）采样；
+#   - 熄屏自动降频为 60 s，并与 /root/e5-power.csv 同次唤醒合并采集；
+#   - 每 60 行或收到 SIGTERM/SIGINT 时持久化到 /etc/e5/powermon/samples.csv
+#     （MAX_LINES=26000，超出裁剪为最近 19500 行）；
+#   - 写 /var/run/powermon.unified（内容为当前 PID），供 powermon backend 与体检核验。
+#
+# 标签口径：若 /root/e5-power.tag.manual 存在且非空则作为手动覆盖；
+# 否则按 usb 状态自动写 /root/e5-power.tag（auto-unplugged / auto-plugged），
+# 历史 CSV 行中的旧 tag 保持原样不改写。
+import json
 import os
+import select
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -10,7 +41,34 @@ import time
 OUT = os.environ.get("ED_SAM_OUT", "/root/e5-power.csv")
 INT = float(os.environ.get("ED_SAM_INT", "60"))
 TAGF = "/root/e5-power.tag"
+MANUAL_TAG = "/root/e5-power.tag.manual"
+SUMMARY = "/tmp/e5-power-summary.json"
 PS = "/sys/class/power_supply"
+CHARGE_STATE = "/tmp/run/e5-charge"
+BL_PATH = "/sys/class/backlight/sprd_backlight/brightness"
+
+# ---- e5-w2-unified-v1: unified powermon sampling ----
+PM_TMP_DIR = "/tmp/powermon"
+PM_CSV = "/tmp/powermon/samples.csv"
+PM_KEEP_DIR = "/etc/e5/powermon"
+PM_KEEP_CSV = "/etc/e5/powermon/samples.csv"
+PM_MARKER = "/var/run/powermon.unified"
+PM_SAVE_EVERY = 60
+PM_MAX_LINES = 26000
+PM_KEEP_LINES = 19500  # PM_MAX_LINES * 3 // 4
+PM_UCI_CFG = "e5-plugin-powermon"
+BAT = PS + "/battery"
+FGU = PS + "/sc27xx-fgu"
+HIZ = PS + "/aw322xx_charger/high_impedance_enable"
+
+# 本机 DTB /battery/ocv-capacity-table-0（25°C，mV -> %）。
+OCV_TABLE = [
+    (3416, 0), (3464, 5), (3509, 10), (3552, 15), (3585, 20),
+    (3621, 25), (3643, 30), (3666, 35), (3698, 40), (3750, 45),
+    (3776, 50), (3813, 55), (3856, 60), (3898, 65), (3951, 70),
+    (3997, 75), (4053, 80), (4104, 85), (4172, 90), (4231, 95),
+    (4326, 100),
+]
 
 HEADER = ("epoch,iso,tag,bt,mono,cap_fgu,cap_bat,v_uV,i_uA,usb,bl,"
           "wlan,rx,tx,cc_mah\n")
@@ -24,9 +82,216 @@ def rd(path, default=""):
         return default
 
 
-def get_tag():
-    t = rd(TAGF)
-    return t if t else "-"
+def _num(v):
+    try:
+        f = float(v)
+        return int(f) if f.is_integer() else f
+    except Exception:
+        return v
+
+
+def _trunc_div(a, b):
+    """与 shell 整数除法一致的向零取整。"""
+    if not b:
+        return 0
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+
+def ocv_to_pct(ocv_mv):
+    if ocv_mv <= OCV_TABLE[0][0]:
+        return 0.0
+    if ocv_mv >= OCV_TABLE[-1][0]:
+        return 100.0
+    for (v0, p0), (v1, p1) in zip(OCV_TABLE, OCV_TABLE[1:]):
+        if v0 <= ocv_mv <= v1:
+            return p0 + (ocv_mv - v0) * (p1 - p0) / float(v1 - v0)
+    return None
+
+
+def stop_ocv_mv():
+    """UCI e5-charge.main.stop_ocv_mv，缺省/无效回退 4053。"""
+    try:
+        p = subprocess.run(["uci", "-q", "get", "e5-charge.main.stop_ocv_mv"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=3)
+        txt = p.stdout.decode("utf-8", "replace").strip()
+        if p.returncode == 0 and txt.isdigit():
+            return int(txt)
+    except Exception:
+        pass
+    return 4053
+
+
+def battery_ocv_summary():
+    """真实 OCV 估算电量与 e5-charge 停充态（只读 sysfs/状态文件）。"""
+    cap_raw = rd(PS + "/battery/capacity")
+    try:
+        cap_pct = int(cap_raw)
+    except (TypeError, ValueError):
+        cap_pct = None
+    ocv_mv = None
+    try:
+        uv = int(rd(PS + "/sc27xx-fgu/voltage_ocv"))
+    except (TypeError, ValueError):
+        uv = None
+    if uv is not None and 3000000 <= uv <= 4500000:
+        ocv_mv = int(round(uv / 1000.0))
+    ocv_pct = round(ocv_to_pct(ocv_mv), 1) if ocv_mv is not None else None
+    stopped_raw = rd(CHARGE_STATE + "/stopped").strip()
+    stopped = 1 if stopped_raw == "1" else 0
+    reason = None
+    if stopped == 1:
+        reason = rd(CHARGE_STATE + "/reason").strip() or None
+    temp_c = None
+    try:
+        temp_c = round(int(rd(PS + "/sc27xx-fgu/temp").strip()) / 10.0, 1)
+    except (TypeError, ValueError):
+        temp_c = None
+    temp_warn = bool(temp_c is not None and (temp_c < 20.0 or temp_c > 35.0))
+    return {
+        "ocv_mv": ocv_mv,
+        "ocv_pct": ocv_pct,
+        "cap_pct": cap_pct,
+        "stopped": stopped,
+        "reason": reason,
+        "stop_ocv_mv": stop_ocv_mv(),
+        "temp_c": temp_c,
+        "temp_warn": temp_warn,
+    }
+
+
+def _calib_usable_segments():
+    """扫描 /root/e5-power.csv 的完整长拔线段，返回最多最近 3 段的等效容量（mAh）。"""
+    rows = []
+    try:
+        with open(OUT, encoding="utf-8", errors="replace") as f:
+            f.readline()
+            for line in f:
+                p = line.rstrip("\n").split(",")
+                if len(p) < 15:
+                    continue
+                try:
+                    t = int(p[0])
+                    fgu = int(float(p[5]))
+                    usb = int(p[9])
+                    cc = float(p[14])
+                except (ValueError, IndexError):
+                    continue
+                if usb not in (0, 1):
+                    continue
+                rows.append((t, usb, cc, fgu))
+    except OSError:
+        return []
+    segs = []
+    cur = None
+    start_i = None
+    for i, r in enumerate(rows):
+        if r[1] == 0:
+            if cur is None:
+                cur = [r]
+                start_i = i
+            else:
+                cur.append(r)
+        else:
+            if cur is not None:
+                # complete: 前一行是插电态，当前行是收口的 usb==1
+                if start_i is not None and start_i > 0 and rows[start_i - 1][1] == 1:
+                    segs.append(cur)
+                cur = None
+                start_i = None
+    # 尾部未收口（当前仍在拔线）不算完整段
+    out = []
+    for seg in segs:
+        if len(seg) < 2:
+            continue
+        t0, t1 = seg[0][0], seg[-1][0]
+        if t1 <= t0:
+            continue
+        hours = (t1 - t0) / 3600.0
+        if hours < 6:
+            continue
+        dcc = seg[-1][2] - seg[0][2]
+        if abs(dcc) < 100:
+            continue
+        df = seg[-1][3] - seg[0][3]
+        if abs(df) < 50:
+            continue
+        cap = abs(dcc) * 1000.0 / abs(df)
+        if 1800.0 <= cap <= 3300.0:
+            out.append((t1, cap))
+    out.sort(key=lambda x: x[0])
+    return [cap for _, cap in out[-3:]]
+
+
+def battery_spec_summary(summ):
+    """额定/设计/实测可用容量与基于 cc_range.ma 的续航口径。"""
+    rated_mah = 3000
+    rated_wh = 11.4
+    nominal_v = 3.8
+    design_mah = None
+    try:
+        uv = int(rd(PS + "/battery/charge_full_design").strip())
+        if uv > 0:
+            design_mah = int(round(uv / 1000.0))
+    except (TypeError, ValueError):
+        design_mah = None
+    vals = _calib_usable_segments()
+    calib_segments = len(vals)
+    if vals:
+        vals = sorted(vals)
+        mid = len(vals) // 2
+        med = vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+        usable_mah = int(med + 0.5)  # 四舍五入（正值）
+    else:
+        usable_mah = rated_mah
+    usable_wh = round(usable_mah * nominal_v / 1000.0, 2)
+    ma = None
+    cr = summ.get("cc_range")
+    if isinstance(cr, dict):
+        try:
+            ma = float(cr.get("ma"))
+        except (TypeError, ValueError):
+            ma = None
+    full_days = None
+    window_80_20_days = None
+    if ma is not None and ma > 0:
+        full_days = round(usable_mah / ma / 24.0, 2)
+        window_80_20_days = round(usable_mah * 0.60 / ma / 24.0, 2)
+    return {
+        "rated_mah": rated_mah,
+        "rated_wh": rated_wh,
+        "nominal_v": nominal_v,
+        "design_mah": design_mah,
+        "usable_mah": usable_mah,
+        "calib_segments": calib_segments,
+        "usable_wh": usable_wh,
+        "full_days": full_days,
+        "window_80_20_days": window_80_20_days,
+    }
+
+
+def tag_write(value):
+    try:
+        tmp = TAGF + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(value + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, TAGF)
+    except Exception:
+        pass
+
+
+def get_tag(usb):
+    manual = rd(MANUAL_TAG, "")
+    if manual:
+        val = manual
+    else:
+        val = "auto-unplugged" if usb == "0" else "auto-plugged"
+    if rd(TAGF, "") != val:
+        tag_write(val)
+    return val
 
 
 _CC = {"v": ""}
@@ -54,59 +319,480 @@ def cc_mah():
         return _CC["v"]
 
 
+def parse_history():
+    """载入已有 CSV 的有效行，供重启后仍能给出最近完整 usb==0 区间。"""
+    samples = []
+    try:
+        with open(OUT, encoding="utf-8", errors="replace") as f:
+            f.readline()  # header
+            for line in f:
+                p = line.rstrip("\n").split(",")
+                if len(p) < 15:
+                    continue
+                try:
+                    t = int(p[0])
+                    v_mv = float(p[7]) / 1000.0
+                    usb = int(p[9])
+                    cc = float(p[14])
+                except (ValueError, IndexError):
+                    continue
+                if usb not in (0, 1):
+                    continue
+                samples.append((t, p[1], v_mv, usb, cc))
+    except OSError:
+        pass
+    return samples
+
+
+def build_summary(samples, now_epoch, usb_now, tag, cc_now, battery_ocv=None):
+    if battery_ocv is None:
+        battery_ocv = battery_ocv_summary()
+    summ = {
+        "updated": int(now_epoch),
+        "source": "cc_mah",
+        "state": "plugged" if usb_now == "1" else ("unplugged" if usb_now == "0" else "unknown"),
+        "usb_online": usb_now,
+        "tag": tag,
+        "cc_mah": _num(cc_now) if cc_now not in ("", None) else None,
+        "cc_range": None,
+        "battery_ocv": battery_ocv,
+    }
+    idx = None
+    for i in range(len(samples) - 1, -1, -1):
+        if samples[i][3] != 0:
+            continue
+        start = i
+        while start > 0 and samples[start - 1][3] == 0:
+            start -= 1
+        seg = samples[start:i + 1]
+        if len(seg) >= 2 and seg[-1][0] > seg[0][0]:
+            idx = i
+            break
+    if idx is None:
+        summ["battery_spec"] = battery_spec_summary(summ)
+        return summ
+    t0, t1 = seg[0][0], seg[-1][0]
+    if t1 <= t0:
+        summ["battery_spec"] = battery_spec_summary(summ)
+        return summ
+    hours = (t1 - t0) / 3600.0
+    cc0, cc1 = seg[0][4], seg[-1][4]
+    dcc = cc1 - cc0
+    ma = abs(dcc) / hours
+    q = 0.0
+    e = 0.0
+    for a, b in zip(seg, seg[1:]):
+        dq = abs(b[4] - a[4])
+        v = (a[2] + b[2]) / 2.0
+        q += dq
+        e += dq * v
+    if q > 0:
+        v_avg = e / q
+        mw = (e / 1000.0) / hours
+    else:
+        v_avg = sum(r[2] for r in seg) / len(seg)
+        mw = ma * v_avg / 1000.0
+    summ["cc_range"] = {
+        "ma": round(ma, 2),
+        "mw": round(mw, 1),
+        "hours": round(hours, 3),
+        "delta_cc_mah": _num(dcc),
+        "v_avg_mv": round(v_avg, 1),
+        "cc0": _num(cc0),
+        "cc1": _num(cc1),
+        "t0": int(t0),
+        "t1": int(t1),
+        "t0_iso": seg[0][1],
+        "t1_iso": seg[-1][1],
+        "is_current": usb_now == "0",
+    }
+    summ["battery_spec"] = battery_spec_summary(summ)
+    return summ
+
+
+def write_summary(obj):
+    tmp = SUMMARY + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, SUMMARY)
+
+
+# ===================== e5-w2-unified-v1: powermon 12 列采样 =====================
+
+_STOP = {"flag": False}
+
+
+def install_stop_signals():
+    """SIGTERM/SIGINT 写入自管道，主循环可立即醒来并落盘退出。"""
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+
+    def _handler(signum, frame):
+        _STOP["flag"] = True
+        try:
+            os.write(w_fd, b"x")
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+    return r_fd, w_fd
+
+
+def interruptible_sleep(seconds, r_fd):
+    """返回 True 表示睡满，False 表示收到停止信号。"""
+    if _STOP["flag"]:
+        return False
+    if seconds <= 0:
+        return True
+    try:
+        ready, _, _ = select.select([r_fd], [], [], seconds)
+    except (OSError, ValueError, InterruptedError):
+        return not _STOP["flag"]
+    if ready:
+        try:
+            os.read(r_fd, 64)
+        except OSError:
+            pass
+    return not _STOP["flag"]
+
+
+def powermon_interval():
+    """UCI e5-plugin-powermon.settings.interval（默认 10，合法 2..300）。"""
+    try:
+        p = subprocess.run(["uci", "-q", "get", PM_UCI_CFG + ".settings.interval"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=3)
+        txt = p.stdout.decode("utf-8", "replace").strip()
+        if p.returncode == 0 and txt.isdigit():
+            v = int(txt)
+            if 2 <= v <= 300:
+                return v
+    except Exception:
+        pass
+    return 10
+
+
+def backlight_val():
+    try:
+        return int(float(rd(BL_PATH, "0")))
+    except (TypeError, ValueError):
+        return 0
+
+
+class PowermonStore(object):
+    """powermon 12 列 CSV 的 /tmp 缓冲与 /etc 持久化（MAX_LINES 裁剪）。"""
+
+    def __init__(self):
+        self.lines = 0
+        self.pending = 0
+        self.rewrite = False
+        self._prepare()
+
+    def _prepare(self):
+        try:
+            os.makedirs(PM_TMP_DIR, exist_ok=True)
+        except Exception:
+            pass
+        try:
+            os.makedirs(PM_KEEP_DIR, exist_ok=True)
+        except Exception:
+            pass
+        # 启动时若 /tmp/powermon/samples.csv 为空，从 /etc/e5/powermon/samples.csv 恢复
+        try:
+            if not os.path.exists(PM_CSV) or os.path.getsize(PM_CSV) == 0:
+                if os.path.exists(PM_KEEP_CSV) and os.path.getsize(PM_KEEP_CSV) > 0:
+                    tmp = PM_CSV + ".restore"
+                    shutil.copyfile(PM_KEEP_CSV, tmp)
+                    os.replace(tmp, PM_CSV)
+        except Exception:
+            pass
+        try:
+            with open(PM_CSV, "rb") as f:
+                self.lines = sum(1 for _ in f)
+        except OSError:
+            self.lines = 0
+
+    def append(self, row):
+        try:
+            with open(PM_CSV, "a", encoding="utf-8", newline="\n") as f:
+                f.write(row + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            return
+        self.lines += 1
+        self.pending += 1
+        if self.lines > PM_MAX_LINES:
+            self._trim()
+        if self.pending >= PM_SAVE_EVERY:
+            self.save()
+
+    def _trim(self):
+        try:
+            with open(PM_CSV, encoding="utf-8", errors="replace") as f:
+                rows = f.readlines()
+            keep = rows[-PM_KEEP_LINES:]
+            tmp = PM_CSV + ".new"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.writelines(keep)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, PM_CSV)
+            self.lines = len(keep)
+            self.rewrite = True
+        except Exception:
+            pass
+
+    def save(self):
+        if self.pending <= 0:
+            return
+        try:
+            os.makedirs(PM_KEEP_DIR, exist_ok=True)
+            keep_empty = (not os.path.exists(PM_KEEP_CSV)) or os.path.getsize(PM_KEEP_CSV) == 0
+            if self.rewrite or keep_empty:
+                tmp = PM_KEEP_CSV + ".new"
+                with open(PM_CSV, "rb") as src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.replace(tmp, PM_KEEP_CSV)
+            else:
+                with open(PM_CSV, encoding="utf-8", errors="replace") as f:
+                    rows = f.readlines()
+                tail = rows[-self.pending:] if self.pending <= len(rows) else rows
+                with open(PM_KEEP_CSV, "a", encoding="utf-8", newline="\n") as f:
+                    f.writelines(tail)
+                    f.flush()
+                    os.fsync(f.fileno())
+            self.pending = 0
+            self.rewrite = False
+        except Exception:
+            pass
+
+
+def ensure_unified_marker():
+    pid = str(os.getpid())
+    if rd(PM_MARKER, "") == pid:
+        return
+    try:
+        tmp = PM_MARKER + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(pid + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PM_MARKER)
+    except Exception:
+        pass
+
+
+def build_powermon_row(tm, sl):
+    """按旧 service.sh 的列口径构造一行 12 列 powermon 采样。"""
+    ua_s = rd(BAT + "/current_now")
+    uv_s = rd(BAT + "/voltage_now")
+    status = rd(BAT + "/status")
+    cap = rd(BAT + "/capacity")
+    fgu = rd(FGU + "/capacity")
+    try:
+        ua = int(ua_s)
+    except (TypeError, ValueError):
+        ua = 0
+    try:
+        uv = int(uv_s)
+    except (TypeError, ValueError):
+        uv = 0
+    if fgu and not fgu.isdigit():
+        fgu = ""
+
+    plugged = 0
+    if rd(PS + "/usb/online") == "1":
+        plugged = 1
+    if rd(PS + "/ac/online") == "1":
+        plugged = 1
+    if status in ("Charging", "Full"):
+        plugged = 1
+    held = 0
+    if plugged == 1:
+        if rd(HIZ) == "1" or (status != "Charging" and ua < -15000):
+            plugged = 0
+            held = 1
+
+    screen = 1 if backlight_val() > 0 else 0
+    hotspot = 1 if rd("/sys/class/net/wlan0/operstate") == "up" else 0
+    saver = 0
+    for p in ("/var/run/hotspotdata.radio-off.0", "/var/run/hotspotdata.radio-off.1",
+              "/var/run/hotspotdata.perf", "/var/run/hotspotdata.cores"):
+        if os.path.exists(p):
+            saver = 1
+            break
+
+    ma = _trunc_div(ua, 1000)
+    mv = _trunc_div(uv, 1000)
+    mw = _trunc_div(-ua * mv, 1000000)
+    return "%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%d,%d" % (
+        tm, ma, mv, mw, plugged, screen, hotspot, saver, cap or "", fgu, sl, held)
+
+
+def power_round(f, samples, now_epoch, monotonic, usb):
+    """原有 15 列 /root/e5-power.csv + summary 一轮采样（60 s 周期）。"""
+    bt = 0.0
+    try:
+        bt = float(rd("/proc/uptime", "0 0").split()[0])
+    except Exception:
+        bt = 0.0
+    wl = rd("/sys/class/net/wlan0/operstate") or "none"
+    if wl == "none":
+        rx = tx = ""
+    else:
+        rx = rd("/sys/class/net/wlan0/statistics/rx_packets")
+        tx = rd("/sys/class/net/wlan0/statistics/tx_packets")
+    tag = get_tag(usb)
+    cc = cc_mah()
+    iso = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_epoch))
+    row = [
+        "%d" % int(now_epoch),
+        iso,
+        tag,
+        "%.2f" % bt,
+        "%.2f" % monotonic,
+        rd(PS + "/sc27xx-fgu/capacity"),
+        rd(PS + "/battery/capacity"),
+        rd(PS + "/sc27xx-fgu/voltage_now"),
+        rd(PS + "/sc27xx-fgu/current_now"),
+        usb,
+        rd(BL_PATH),
+        wl,
+        rx,
+        tx,
+        cc,
+    ]
+    try:
+        f.write(",".join(row) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    except Exception:
+        pass
+    try:
+        epoch_i = int(now_epoch)
+        if usb in ("0", "1") and cc not in ("", None):
+            try:
+                v_mv = float(row[7]) / 1000.0
+                cc_f = float(cc)
+            except (ValueError, TypeError):
+                pass
+            else:
+                samples.append((epoch_i, iso, v_mv, int(usb), cc_f))
+                if len(samples) > 20000:
+                    del samples[:len(samples) - 20000]
+        summ = build_summary(samples, epoch_i, usb, tag, cc,
+                             battery_ocv=battery_ocv_summary())
+        write_summary(summ)
+    except Exception:
+        pass
+
+
 def main():
     fresh = not os.path.exists(OUT)
+    samples = parse_history()
     f = open(OUT, "a")
     if fresh:
         f.write(HEADER)
         f.flush()
         os.fsync(f.fileno())
 
+    # ---- e5-w2-unified-v1: 初始化统一采样器 ----
+    r_fd, _w_fd = install_stop_signals()
+    pm_store = PowermonStore()
+    ensure_unified_marker()
+    pm_interval = powermon_interval()
+    cfg_check = 0
+    power_int = max(2, int(round(INT)))
+    boot_off = None
+    sync_at = 0
+    last_pm_mono = None
+    last_power_mono = None
+    prev_up = None
+    prev_mono = None
+
     while True:
-        t0 = time.time()
+        top_mono = time.monotonic()
+        up_s = rd("/proc/uptime", "0 0").split()[0]
         try:
-            bt = float(rd("/proc/uptime", "0 0").split()[0])
-        except Exception:
-            bt = 0.0
-        mono = time.monotonic()
+            up = float(up_s)
+        except (TypeError, ValueError):
+            up = 0.0
+        now_epoch = time.time()
+        screen_on = backlight_val() > 0
 
-        wl = rd("/sys/class/net/wlan0/operstate") or "none"
-        if wl == "none":
-            rx = tx = ""
+        do_power = (last_power_mono is None
+                    or (top_mono - last_power_mono) >= (power_int - 1.0))
+        if screen_on:
+            do_pm = (last_pm_mono is None
+                     or (top_mono - last_pm_mono) >= (pm_interval - 0.5))
         else:
-            rx = rd("/sys/class/net/wlan0/statistics/rx_packets")
-            tx = rd("/sys/class/net/wlan0/statistics/tx_packets")
+            # 熄屏降频为 power_int，与 /root/e5-power.csv 同次唤醒合并采集
+            do_pm = do_power
 
-        row = [
-            "%d" % int(t0),
-            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
-            get_tag(),
-            "%.2f" % bt,
-            "%.2f" % mono,
-            rd(PS + "/sc27xx-fgu/capacity"),
-            rd(PS + "/battery/capacity"),
-            rd(PS + "/sc27xx-fgu/voltage_now"),
-            rd(PS + "/sc27xx-fgu/current_now"),
-            rd(PS + "/usb/online"),
-            rd("/sys/class/backlight/sprd_backlight/brightness"),
-            wl,
-            rx,
-            tx,
-            cc_mah(),
-        ]
-        try:
-            f.write(",".join(row) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        except Exception:
-            pass
+        if do_pm:
+            sl = 0
+            if prev_up is not None:
+                suspended = (up - prev_up) - (top_mono - prev_mono)
+                if suspended > 2.0:
+                    sl = int(suspended + 0.5)
+            prev_up = up
+            prev_mono = top_mono
+            up_i = int(up)
+            now_i = int(now_epoch)
+            if boot_off is None or up_i >= sync_at:
+                boot_off = now_i - up_i
+                sync_at = up_i + 3600
+            row = build_powermon_row(boot_off + up_i, sl)
+            pm_store.append(row)
+            last_pm_mono = top_mono
 
-        el = time.time() - t0
-        time.sleep(max(1.0, INT - el))
+        if do_power:
+            usb = rd(PS + "/usb/online", "")
+            power_round(f, samples, now_epoch, time.monotonic(), usb)
+            last_power_mono = top_mono
+
+        ensure_unified_marker()
+        if _STOP["flag"]:
+            break
+
+        # 每分钟刷新一次 UCI interval（与旧 service.sh 一致）
+        cfg_check += pm_interval
+        if cfg_check >= 60:
+            cfg_check = 0
+            pm_interval = powermon_interval()
+
+        now_mono = time.monotonic()
+        if screen_on:
+            pm_rem = pm_interval - (now_mono - last_pm_mono)
+            pw_rem = power_int - (now_mono - last_power_mono)
+            wait_s = min(pm_rem, pw_rem)
+        else:
+            wait_s = power_int - (now_mono - last_power_mono)
+        if wait_s < 1.0:
+            wait_s = 1.0
+        if not interruptible_sleep(wait_s, r_fd):
+            break
+
+    try:
+        pm_store.save()
+    except Exception:
+        pass
+    try:
+        f.flush()
+    except Exception:
+        pass
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(0)
